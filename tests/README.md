@@ -104,7 +104,7 @@ its object and source are included in the fixture receipts. Add `controls` as a 
 84 exclusion controls against an unpatched reference. The complete regression must fail on that reference at the
 missing early application-dispatch assertion. This test does not need the NR model or a headset and does not measure FPS.
 
-The experimental NR/FG integration suite also includes `nr_intermediate_commit_regression.cpp`.
+The NR/FG integration suite also includes `nr_intermediate_commit_regression.cpp`.
 Build it with the same matching runtime objects as `nr_fg_runtime_regression.cpp` before running
 `run-fg-regressions.py --suite integration` or `--suite all`. Its eight modes enforce a bounded native
 commit queue and final-layer consumption, including depth replacement, static re-release and later
@@ -178,7 +178,7 @@ timeout on all modes. Native sample progress is not proof of Virtual Desktop sch
 
 ## Validation checkpoint: 2026-10-09
 
-Runtime code under test: `e7ed57a` on `experimental-nr` and `bfa50e7` on `stable`.
+These historical results compare the NR/FG build at `e7ed57a` with the legacy Standard build at `bfa50e7`.
 
 | Check | Scope | Result |
 | --- | --- | --- |

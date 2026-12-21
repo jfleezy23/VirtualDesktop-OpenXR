@@ -1,14 +1,34 @@
 # Contributing
 
-Keep changes small and explain the failure or behavior they address. Target `stable` for general runtime fixes and
-`experimental-nr` for NR work. Preserve upstream attribution, `LICENSE`, and `THIRD_PARTY`. Do not mix unrelated cleanup
-with a behavior change.
+Target `main` for every pull request, including runtime, NR, FG, Controls and documentation changes.
+It is the only branch used for releases. The `stable` branch preserves the legacy Standard runtime.
+For installation, use the [latest release](https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/latest).
+
+Keep changes small and explain the failure or behavior they address. Preserve upstream attribution, `LICENSE`
+and `THIRD_PARTY`. Keep unrelated cleanup separate from behavior changes.
 
 Before merging, provide meaningful regression evidence: a behavior-changing fix should have a test that fails for the
 original failure and passes with the fix, including relevant positive controls. Rebuild runtime headers, objects, and
 linked fixtures together. Old object cohorts are not evidence for current source. Have an independent read-only reviewer
 challenge correctness, resource ownership, error paths, and test blind spots; resolve or explicitly adjudicate each finding.
 This is a review gate, not a requirement for a particular review service.
+
+## Updating an existing clone
+
+The former `experimental-nr` branch is now `main`. Existing installs and release tags are unchanged.
+For a clone of this fork with the old local branch and no local `main`, run these commands from the repository root.
+Replace `origin` with the remote for **this fork** if you also track upstream. If you originally cloned only
+the old branch, run `git remote set-branches origin main` first to update that single-branch fetch rule.
+
+```sh
+git fetch origin
+git branch -m experimental-nr main
+git branch --set-upstream-to=origin/main main
+git remote set-head origin -a
+```
+
+If a local `main` already exists, inspect `git branch -vv` before renaming anything. Keep any unrelated local
+branch and its commits under a distinct name. Update scripts that fetch raw files or Git refs to use `main`.
 
 ## Source checks
 
@@ -20,20 +40,16 @@ argument handling and a small MSBuild project in paths containing spaces.
 
 ```powershell
 python -m pip install clang-format==22.1.1
-python -m unittest discover -s scripts/tests -p test_hygiene.py -v
+python -m unittest discover -s scripts/tests -p 'test_*.py' -v
 python -m compileall -q scripts/check-hygiene.py scripts/tests
 python scripts/check-hygiene.py
-git diff --check 1a83fec8b5c565b14b06ffa8e1eb7e4768057573
+git diff --check 925dc598c524cb48b37fa4b0a2bff471f75fc5c4
 ```
 
-The fork's public contribution branches are `stable` and `experimental-nr`. Source checks do not require a `main` branch.
-The CLI defaults to stable's pinned upstream commit `1a83fec8b5c565b14b06ffa8e1eb7e4768057573` and fails if that commit
-is unavailable. A full-history clone includes the baseline through stable's history; in a shallow checkout, fetch sufficient
-history before running checks (for example, `git fetch --unshallow origin`). Use `--base <commit-or-ref>` for another actual
-review baseline, including a local upstream ref if present. The commands above use stable's baseline. For experimental NR,
-use `--base 925dc598c524cb48b37fa4b0a2bff471f75fc5c4`, the retained upstream NR baseline;
-its vendor imports are inherited NR content. CI uses those branch baselines
-for source hygiene and the PR base or previous push commit for diagnostic comparisons (branch baseline for manual/new-branch runs).
+The CLI and CI use the same upstream NR commit, `925dc598c524cb48b37fa4b0a2bff471f75fc5c4`, for source hygiene.
+It includes the inherited vendor imports. If a shallow clone lacks this commit, fetch the missing history first.
+Use `--base <commit-or-ref>` for a different local comparison.
+
 `--clang-format <executable>` selects an installed formatter. The check reads current working-tree text, normalizes
 line endings to LF, and includes untracked, unignored files. It checks all tracked paths for case collisions, added text
 for whitespace, common credential patterns and personal machine paths, and new or changed binary/generated artifacts.
@@ -46,7 +62,7 @@ Review `git status`, staged paths, and `git diff --cached --check` before commit
 
 ## Core builds and diagnostics
 
-`experimental-nr` defaults to Visual Studio 2026, MSVC **14.51.36231** (v145), and Windows SDK **10.0.26100.0**.
+`main` defaults to Visual Studio 2026, MSVC **14.51.36231** (v145), and Windows SDK **10.0.26100.0**.
 Install those C++ tools plus Git, Python and NuGet. The helper selects VS 2026 through `vswhere`; `-MsBuildPath`
 selects an explicit installation. `-Toolset v143` remains available for deliberate legacy comparisons.
 
@@ -70,7 +86,7 @@ Reuse that compiler path for later builds through `VDXR_DXC_PATH` or the build h
 Shader compilation fails if the selected tools differ; it does not silently fall back to an older compiler.
 D3D11 shaders retain their existing compilation path.
 
-The experimental x64 project and NR/FG build helper also default to v145. CI uses the VS 2026 runner and the pinned
+The x64 project and NR/FG build helper also default to v145. CI uses the VS 2026 runner and the pinned
 compiler for both candidate and diagnostic baseline; comparisons never mix compiler generations. The runtime remains
 C++17 with `/fp:precise`, and the synthesis module remains C++20. This compiler policy does not enable fast math,
 PGO, new CPU instruction requirements, or change the installed NR model and appearance settings.
@@ -79,16 +95,17 @@ Use the [retained frame-generation build recipe](docs/build-retained-fg.md) for 
 DXC/grid/depth variant. It records the exact cache flags, external compiler/dependency inputs, and PGO-disabled build
 command. The generic NR/FG build helper retains its existing defaults.
 
-For `stable`, check `Release` and `ReleaseBundle` on Win32 and x64. For `experimental-nr`, check both configurations on x64;
-Win32 NR is unsupported until its inherited NGX architecture gap is fixed and verified. Compile and analyze fresh baseline
-and candidate sources with the same tools and configuration. Require no newly introduced compiler/analyzer diagnostics;
-review inherited diagnostics separately. CI compares diagnostic identities and occurrence counts while ignoring shifted
-line numbers. An analyzer result is additional evidence, not a substitute for regression tests or source review.
+## Community validation
 
-The community workflow runs source checks, supported core builds, an analyzer comparison, and CPU input, watcher, and
-actual-DLL redirect negotiation regressions on both stable and experimental NR. Those fixtures use each branch's fresh x64
-ReleaseBundle objects and matching headers. It does not upload runtime,
-test, or vendor DLLs, invoke installer signing, or select the system runtime. The upstream workflow is retained separately.
+Pushes and pull requests to `main` run [Community validation](.github/workflows/community-validation.yml).
+It builds and analyzes **Release** and **ReleaseBundle** on x64. Win32 NR remains unsupported.
+For compiler diagnostics, CI compares the same toolchain and configuration against the pull request base or
+previous push commit. A manual run on `main` or the first push that creates `main` uses the checked-out commit's first parent.
+CI rejects new diagnostics and increases in their counts while ignoring shifted line numbers.
+
+The workflow tests input, settings changes and runtime redirection using fresh x64 ReleaseBundle objects
+and matching headers. It also checks the standalone runtime. It has read-only repository access.
+Maintainers verify and publish the runtime and Controls separately from CI.
 
 The linked CPU fixtures and runtime DLL import the Vulkan loader even though these tests do not create a Vulkan session.
 Headless CI stages the x64 loader and its license from [LunarG's runtime components](https://vulkan.lunarg.com/sdk/home/),

@@ -1,11 +1,8 @@
 # MSVC 14.51 builds and optional PGO experiments
 
-The experimental NR branch now defaults to MSVC 14.51.36231 (v145) in the x64
-project, helpers and CI. The stable branch remains separate. Keep legacy tools
-alongside the new ones for explicit comparison builds;
-do not reuse objects or PCH files across compiler versions. This is a CPU runtime
-compiler experiment: FXC helper shaders and the separate NR vendor module are not
-recompiled by changing the C++ toolchain.
+`main` uses MSVC 14.51.36231 (v145) for the x64 project, helpers and CI. Keep legacy tools
+for explicit comparison builds. Rebuild objects and precompiled headers when switching compiler versions.
+Changing the C++ toolchain leaves the FXC helper shaders and the separate NR vendor module unchanged.
 
 The pinned Windows SDK C++/WinRT header includes experimental coroutines under
 C++17. `scripts/Experimental-MSVC145.props` provides that compatibility for v145.

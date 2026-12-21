@@ -1,8 +1,11 @@
 blank_issues_enabled: false
 contact_links:
-  - name: VirtualDesktop-OpenXR Homepage
+  - name: Latest NR/FG release
+    url: https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/latest
+    about: Download the runtime and Controls and check the installation guide.
+  - name: Upstream VirtualDesktop-OpenXR wiki
     url: https://github.com/mbucchia/VirtualDesktop-OpenXR/wiki
-    about: The homepage has a lot of useful information, including Compatibility list.
+    about: Reference information for the upstream runtime.
   - name: OpenXR Toolkit Homepage
     url: https://mbucchia.github.io/OpenXR-Toolkit/
     about: The homepage has A LOT OF INFORMATION if you are using OpenXR Toolkit. Check there first for the answer to your questions/issues. There is a Search bar at the top.

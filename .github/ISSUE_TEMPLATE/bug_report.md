@@ -20,10 +20,11 @@ _If available, attach `OpenXR.log` from `%ProgramData%\Virtual Desktop`. Review 
 - _Store edition (Steam, Oculus/Meta, other)_:
 - _Launch method and any translation layer/build (OpenComposite, ReviveXR, other)_:
 - _Version of Virtual Desktop_:
+- _NR/FG release tag or main commit and Controls version_:
 - _Headset, GPU and graphics driver_:
 - _Runtime shown in VD's overlay; Stock or Custom selected in Controls_:
 - _NR on/off; processing resolution; coverage_:
-- _FG Off/2×/3×; NVIDIA/FidelityFX; VD SSW on/off_:
+- _FG mode (Off, 2×, 3×, 4× or Auto), effective multiplier, NVIDIA/FidelityFX and VD SSW setting_:
 
 **To Reproduce**
 

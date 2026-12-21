@@ -87,10 +87,9 @@ close the game, select **Stock VDXR**, then launch again.
 
 ## Branches and development
 
-| Branch | Purpose |
-| --- | --- |
-| [experimental-nr](https://github.com/jfleezy23/VirtualDesktop-OpenXR/tree/experimental-nr) (default) | Current NR/FG release and development branch. |
-| [stable](https://github.com/jfleezy23/VirtualDesktop-OpenXR/tree/stable) | Deprecated source for the Standard runtime. |
+[Download the latest release](https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/latest) for the Windows runtime and Controls.
+All development and releases use [`main`](https://github.com/jfleezy23/VirtualDesktop-OpenXR/tree/main).
+The [`stable` branch](https://github.com/jfleezy23/VirtualDesktop-OpenXR/tree/stable) preserves the legacy Standard runtime for reference.
 
 To rebuild a dated NR/FG release, use the corresponding-source ZIP attached to that release. It contains the sources
 used for the shipped binaries. The guides describe the current controls. Illustrations show an earlier layout.
