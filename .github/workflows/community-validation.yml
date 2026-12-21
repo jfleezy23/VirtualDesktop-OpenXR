@@ -2,13 +2,17 @@ name: Community validation
 
 on:
   push:
-    branches: [stable, experimental-nr]
+    branches: [main]
   pull_request:
-    branches: [stable, experimental-nr]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  VDXR_TOOLSET: v145
+  VDXR_VCTOOLS_VERSION: 14.51.36231
 
 concurrency:
   group: community-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -20,16 +24,11 @@ defaults:
 
 jobs:
   source-checks:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: windows-2025-vs2026
     timeout-minutes: 25
     outputs:
       base: ${{ steps.base.outputs.sha }}
-      platforms: ${{ steps.base.outputs.platforms }}
-      experimental: ${{ steps.base.outputs.experimental }}
-      runner: ${{ steps.base.outputs.runner }}
-      vs_range: ${{ steps.base.outputs.vs_range }}
-      toolset: ${{ steps.base.outputs.toolset }}
-      tools_version: ${{ steps.base.outputs.tools_version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,38 +39,16 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.13'
-      - name: Resolve review baseline and supported architectures
+      - name: Resolve analyzer comparison baseline
         id: base
         env:
           BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
-          TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
-          STABLE_BASELINE: 6da20fe478e331c05672243fd82a9a1500cd39f5
-          NR_BASELINE: 925dc598c524cb48b37fa4b0a2bff471f75fc5c4
         run: |
-          # NR's vendor imports and architecture limits belong to its inherited upstream baseline.
-          $hygieneRef = if ($env:TARGET_BRANCH -eq 'experimental-nr') { $env:NR_BASELINE } else { $env:STABLE_BASELINE }
-          $hygieneSha = git rev-parse --verify "$hygieneRef^{commit}"
-          if ($LASTEXITCODE -ne 0) { throw 'The source hygiene baseline is unavailable.' }
-          "hygiene_sha=$hygieneSha" >> $env:GITHUB_OUTPUT
-          if (!$env:BASE_REF -or $env:BASE_REF -match '^0+$') { $env:BASE_REF = $hygieneSha }
-          $sha = git rev-parse --verify "$($env:BASE_REF)^{commit}"
+          # Manual runs and new branch events have no previous push SHA.
+          if (!$env:BASE_REF -or $env:BASE_REF -match '^0+$') { $env:BASE_REF = 'HEAD^1' }
+          $sha = git rev-parse --verify --end-of-options "$($env:BASE_REF)^{commit}"
           if ($LASTEXITCODE -ne 0) { throw 'The review baseline is unavailable.' }
           "sha=$sha" >> $env:GITHUB_OUTPUT
-          if ($env:TARGET_BRANCH -eq 'experimental-nr') {
-            'platforms=["x64"]' >> $env:GITHUB_OUTPUT
-            'experimental=true' >> $env:GITHUB_OUTPUT
-            'runner=windows-2025-vs2026' >> $env:GITHUB_OUTPUT
-            'vs_range=[18.0,19.0)' >> $env:GITHUB_OUTPUT
-            'toolset=v145' >> $env:GITHUB_OUTPUT
-            'tools_version=14.51.36231' >> $env:GITHUB_OUTPUT
-          } else {
-            'platforms=["Win32","x64"]' >> $env:GITHUB_OUTPUT
-            'experimental=false' >> $env:GITHUB_OUTPUT
-            'runner=windows-2022' >> $env:GITHUB_OUTPUT
-            'vs_range=[17.0,18.0)' >> $env:GITHUB_OUTPUT
-            'toolset=v143' >> $env:GITHUB_OUTPUT
-            'tools_version=14.44.35207' >> $env:GITHUB_OUTPUT
-          }
       - name: Install pinned formatter
         run: |
           python -m pip install clang-format==22.1.1
@@ -86,7 +63,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Current source hygiene
         env:
-          REVIEW_BASE: ${{ steps.base.outputs.hygiene_sha }}
+          # The upstream NR commit already includes the inherited vendor files.
+          REVIEW_BASE: 925dc598c524cb48b37fa4b0a2bff471f75fc5c4
         run: |
           python scripts/check-hygiene.py --base $env:REVIEW_BASE
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -95,15 +73,12 @@ jobs:
 
   core-builds:
     needs: source-checks
-    runs-on: ${{ needs.source-checks.outputs.runner }}
-    env:
-      VDXR_TOOLSET: ${{ needs.source-checks.outputs.toolset }}
-      VDXR_VCTOOLS_VERSION: ${{ needs.source-checks.outputs.tools_version }}
+    runs-on: windows-2025-vs2026
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(needs.source-checks.outputs.platforms) }}
+        platform: [x64]
         configuration: [Release, ReleaseBundle]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -115,10 +90,9 @@ jobs:
           python-version: '3.13'
       - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
         with:
-          vs-version: ${{ needs.source-checks.outputs.vs_range }}
+          vs-version: '[18.0,19.0)'
           msbuild-architecture: x64
       - name: Install pinned MSVC for core and CPU regressions
-        if: needs.source-checks.outputs.experimental == 'true'
         run: |
           $installation = & ./.github/scripts/Install-Msvc145.ps1
           "VDXR_VS_INSTALLATION=$installation" >> $env:GITHUB_ENV
@@ -138,7 +112,7 @@ jobs:
           & scripts/Build-CommunityRuntime.ps1 -Configuration $env:BUILD_CONFIGURATION -Platform $env:BUILD_PLATFORM -Toolset $env:VDXR_TOOLSET -VCToolsVersion $env:VDXR_VCTOOLS_VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Stage pinned Vulkan loader for CPU regressions
-        if: (needs.source-checks.outputs.experimental == 'true' || github.base_ref == 'stable' || github.ref_name == 'stable') && matrix.platform == 'x64' && matrix.configuration == 'ReleaseBundle'
+        if: matrix.platform == 'x64' && matrix.configuration == 'ReleaseBundle'
         run: |
           $systemLoader = Join-Path $env:SystemRoot 'System32/vulkan-1.dll'
           Write-Output "System32 Vulkan loader present before staging: $(Test-Path -LiteralPath $systemLoader)"
@@ -172,21 +146,19 @@ jobs:
             $archive.Dispose()
           }
       - name: CPU regressions on fresh matching runtime objects
-        if: (needs.source-checks.outputs.experimental == 'true' || github.base_ref == 'stable' || github.ref_name == 'stable') && matrix.platform == 'x64' && matrix.configuration == 'ReleaseBundle'
+        if: matrix.platform == 'x64' && matrix.configuration == 'ReleaseBundle'
         run: |
           $source = (Resolve-Path 'virtualdesktop-openxr').Path
           $objects = (Resolve-Path 'bin/community/build/x64/ReleaseBundle/obj').Path
-          if ($env:VDXR_TOOLSET -eq 'v145') {
-            Import-Module "$env:VDXR_VS_INSTALLATION/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
-            Enter-VsDevShell -VsInstallPath $env:VDXR_VS_INSTALLATION -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64 -vcvars_ver=$env:VDXR_VCTOOLS_VERSION -winsdk=10.0.26100.0"
-            & tests/build-nr-spatial-regression.ps1 -PolicyOnly -OutputDirectory 'bin/community/nr-spatial-policy'
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $compilerDirectory = [IO.DirectoryInfo](Split-Path (Get-Command cl.exe -ErrorAction Stop).Source)
-            & tests/build-game-profiles-regression.ps1 -OutputDirectory 'bin/community/game-profiles' -VCToolsDirectory $compilerDirectory.Parent.Parent.Parent.FullName
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & tests/vr_input_build.cmd -SourceDirectory $source -RuntimeObjectDirectory $objects -TestSource 'nr_fg_4x_phase_regression.cpp' -Toolset $env:VDXR_TOOLSET
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          Import-Module "$env:VDXR_VS_INSTALLATION/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $env:VDXR_VS_INSTALLATION -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64 -vcvars_ver=$env:VDXR_VCTOOLS_VERSION -winsdk=10.0.26100.0"
+          & tests/build-nr-spatial-regression.ps1 -PolicyOnly -OutputDirectory 'bin/community/nr-spatial-policy'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $compilerDirectory = [IO.DirectoryInfo](Split-Path (Get-Command cl.exe -ErrorAction Stop).Source)
+          & tests/build-game-profiles-regression.ps1 -OutputDirectory 'bin/community/game-profiles' -VCToolsDirectory $compilerDirectory.Parent.Parent.Parent.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & tests/vr_input_build.cmd -SourceDirectory $source -RuntimeObjectDirectory $objects -TestSource 'nr_fg_4x_phase_regression.cpp' -Toolset $env:VDXR_TOOLSET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($fixture in @('vr_input_regression.cpp', 'vr_input_watcher_regression.cpp', 'nonnr_input_regression.cpp', 'nonnr_gpu_timer_regression.cpp', 'nonnr_async_regression.cpp', 'nonnr_copy_preprocess_regression.cpp', 'nonnr_gl_regression.cpp')) {
             & tests/vr_input_build.cmd -SourceDirectory $source -RuntimeObjectDirectory $objects -TestSource $fixture -Toolset $env:VDXR_TOOLSET
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -239,9 +211,7 @@ jobs:
           }
           Invoke-Regression 'bin/vr-input-tests/vr_input_regression.exe' @() 'input'
           Invoke-Regression 'bin/vr-input-tests/vr_input_watcher_regression.exe' @() 'watcher'
-          if ($env:VDXR_TOOLSET -eq 'v145') {
-            Invoke-Regression 'bin/vr-input-tests/nr_fg_4x_phase_regression.exe' @() '4x-phase'
-          }
+          Invoke-Regression 'bin/vr-input-tests/nr_fg_4x_phase_regression.exe' @() '4x-phase'
           Invoke-Regression 'bin/vr-input-tests/nonnr_gpu_timer_regression.exe' @('contract') 'nonnr-gpu-timer'
           Invoke-Regression 'bin/vr-input-tests/nonnr_gl_regression.exe' @('initial-wgl') 'nonnr-gl-initial-wgl'
           Invoke-Regression 'bin/vr-input-tests/nonnr_gl_regression.exe' @('double-fault') 'nonnr-gl-double-fault'
@@ -291,18 +261,16 @@ jobs:
 
   analyzer-comparison:
     needs: source-checks
-    runs-on: ${{ needs.source-checks.outputs.runner }}
+    runs-on: windows-2025-vs2026
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(needs.source-checks.outputs.platforms) }}
+        platform: [x64]
         configuration: [Release, ReleaseBundle]
     env:
       BUILD_PLATFORM: ${{ matrix.platform }}
       BUILD_CONFIGURATION: ${{ matrix.configuration }}
-      VDXR_TOOLSET: ${{ needs.source-checks.outputs.toolset }}
-      VDXR_VCTOOLS_VERSION: ${{ needs.source-checks.outputs.tools_version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -320,14 +288,13 @@ jobs:
           python-version: '3.13'
       - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
         with:
-          vs-version: ${{ needs.source-checks.outputs.vs_range }}
+          vs-version: '[18.0,19.0)'
           msbuild-architecture: x64
       - name: Set up pinned DXC for both cohorts
         run: |
           $dxc = & candidate/scripts/Setup-Dxc.ps1 -OutputDirectory (Join-Path $env:RUNNER_TEMP 'vdxr-dxc-1.9.2609')
           "VDXR_DXC_PATH=$dxc" >> $env:GITHUB_ENV
       - name: Install pinned MSVC for both cohorts
-        if: needs.source-checks.outputs.experimental == 'true'
         run: '& ./candidate/.github/scripts/Install-Msvc145.ps1'
       - name: Restore and analyze baseline and candidate with identical tools
         run: |

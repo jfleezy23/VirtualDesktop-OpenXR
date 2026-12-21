@@ -84,7 +84,7 @@ class HygieneTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         output = io.StringIO()
-        with mock.patch.object(module, "STABLE_BASELINE", baseline, create=True), mock.patch.object(
+        with mock.patch.object(module, "NR_BASELINE", baseline), mock.patch.object(
             sys, "argv", [str(SCRIPT), "--repo", str(self.repo), "--clang-format", FORMATTER]
         ), contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             code = module.main()
@@ -284,6 +284,58 @@ class HygieneTests(unittest.TestCase):
     def test_wrong_formatter_version_is_rejected(self):
         self.write("new.cpp", "int value;\n")
         self.assert_rejects("22.1.1", "--clang-format", sys.executable)
+
+
+class WorkflowBaselineTests(unittest.TestCase):
+    """Exercise the same baseline selection that the GitHub runner executes."""
+
+    workflow = SCRIPT.parents[1] / ".github/workflows/community-validation.yml"
+
+    def test_hygiene_default_matches_ci(self):
+        spec = importlib.util.spec_from_file_location("hygiene_cli", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertIn(f"REVIEW_BASE: {module.NR_BASELINE}", self.workflow.read_text(encoding="utf-8"))
+
+    def test_diagnostics_use_event_base_or_first_parent(self):
+        lines = self.workflow.read_text(encoding="utf-8").splitlines(keepends=True)
+        step = next(i for i, line in enumerate(lines) if line.strip() == "id: base")
+        start = lines.index("        run: |\n", step) + 1
+        end = next(i for i in range(start, len(lines)) if lines[i].startswith("      - "))
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            script = directory / "base.ps1"
+            script.write_text(textwrap.dedent("".join(lines[start:end])), encoding="utf-8")
+            output = directory / "output.txt"
+            shell = shutil.which("pwsh") or shutil.which("powershell")
+            self.assertIsNotNone(shell)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=directory, text=True).strip()
+
+            git("init", "--initial-branch=main", "--quiet")
+            revisions = []
+            for message in ("base", "parent", "candidate"):
+                git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "--allow-empty", "-m", message, "--quiet")
+                revisions.append(git("rev-parse", "HEAD"))
+            for base, expected in [(revisions[0], revisions[0]), ("", revisions[1]),
+                                   ("0" * 40, revisions[1]), ("missing", None)]:
+                with self.subTest(base=base):
+                    output.write_bytes(b"")
+                    result = subprocess.run(
+                        [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                        cwd=directory, capture_output=True, text=True, timeout=15,
+                        env=dict(os.environ, BASE_REF=base, GITHUB_OUTPUT=str(output)),
+                    )
+                    if expected is None:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(output.read_bytes(), b"")
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        raw = output.read_bytes()
+                        encoding = "utf-16" if raw.startswith(b"\xff\xfe") else "utf-8-sig"
+                        self.assertEqual(raw.decode(encoding).strip(), f"sha={expected}")
 
 
 class WorkflowDiagnosticTests(unittest.TestCase):
