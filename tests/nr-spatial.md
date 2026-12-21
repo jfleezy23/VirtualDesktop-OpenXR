@@ -76,13 +76,13 @@ The runner reuses the retained runtime fixture's compiler and linker options. It
 | --- | --- |
 | `native100` | Native backend geometry and lazy spatial bypass; unchanged final eye packing and pixels. |
 | `sequence` | Native/reduced switches, 80/75/90% geometry, unequal eyes and independent depth rectangles, source replacement reset, changing image banks, and native-size final output. |
-| `evaluate-failure` | Second-eye evaluation error propagates without publishing a partial frame; feature ownership balances. |
-| `create-failure` | Both normal and manual-loader creation attempts fail; no stale output is published. |
+| `evaluate-failure` and `native-evaluate-failure` | A second-eye evaluation failure submits this frame’s complete original stereo pair with depth; later frames bypass NR and feature ownership balances. |
+| `create-failure` and `native-create-failure` | A second-eye creation failure submits this frame’s complete original stereo pair and depth. The runtime bypasses the rejected model without resubmitting stale pixels. |
 | `signal-failure` | Real execution precedes a rejected completion signal; uncertain ownership survives until a blocked native drain completes. |
 | `wait-failure` | Accepted submission precedes a rejected D3D11 consumer wait; resources survive until completion and final output is not published. |
 | `wait-retry-off`, `signal-retry-off` and the corresponding `native-` variants | On both reduced and native processing paths, a rejected output wait or completion signal must drain before the first source copy of a new frame with NR off. Later frames re-enable NR and check both eyes and balanced feature ownership. |
 
-Every child has a 90-second bound. Success requires exit zero, exactly one complete `PASS: public runtime <mode>; ...` marker, and no assertion failures or unexpected `FAIL:` lines. Each of the four injected-failure modes intentionally emits exactly one inherited `FAIL: xrEndFrame(session, &end): -2` before its final PASS. The runner preserves and checks that expected diagnostic; it does not suppress it or treat an unrelated failure as success.
+Every child has a 90-second bound. Success requires exit zero, exactly one complete `PASS: public runtime <mode>; ...` marker, and no assertion failures or unexpected `FAIL:` lines. The completion signal and consumer-wait fault modes each emit exactly one inherited `FAIL: xrEndFrame(session, &end): -2` before its final PASS. The runner preserves and checks that expected diagnostic; it does not suppress it or treat an unrelated failure as success.
 
 For an old frozen baseline, omit `-CandidateSpatial` and pass its matching frozen `SourceDirectory` and object cohort. The two-mode run should retain a native100 pass and a reduced-sequence failure when the setting is ignored. This is a negative baseline, not a successful candidate run.
 

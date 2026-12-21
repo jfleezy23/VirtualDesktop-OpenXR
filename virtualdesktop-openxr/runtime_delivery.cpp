@@ -8,7 +8,7 @@ namespace virtualdesktop_openxr {
         const auto settings = vdxr_profiles::readCurrent(xr::utf8_to_wide(RegPrefix));
         const auto mode = settings.get("FrameGenerationMode").value_or(0);
         if (m_deliveryTransport || m_isHeadless || m_useOculusRuntime || m_useApplicationDeviceForSubmission ||
-            (!m_d3d11Device && !m_d3d12CommandQueue) || (mode != 2 && mode != 3 && mode != 4) ||
+            (!m_d3d11Device && !m_d3d12CommandQueue) || (mode != 2 && mode != 3 && mode != 4 && mode != 5) ||
             getSetting("quirk_disable_async_submission").value_or(false) || nr_capture::hostRequest().valid)
             return;
         ComPtr<IDXGIDevice> dxgi;

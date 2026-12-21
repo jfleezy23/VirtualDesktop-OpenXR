@@ -6,13 +6,24 @@
 #undef wmain
 #include "../virtualdesktop-openxr/frame_generation_layers.h"
 
+static void checkHr(HRESULT hr) {
+    success(hr, "late-B copy gate");
+}
+#include "nr_fg_last_copy_gate.h"
+
 namespace {
     struct StereoClock {
         inline static std::atomic<double> time{};
+        inline static thread_local double advanceAfterSample{};
         inline static decltype(&ovr_GetTimeInSeconds) original{};
 
         static double OVR_CDECL now() {
-            return time.load();
+            const double sample = time.load();
+            if (advanceAfterSample) {
+                time = advanceAfterSample;
+                advanceAfterSample = 0;
+            }
+            return sample;
         }
         StereoClock() {
             time = ovr_GetTimeInSeconds();
@@ -27,6 +38,40 @@ namespace {
         ~StereoClock() {
             if (DetourTransactionBegin() || DetourUpdateThread(GetCurrentThread()) ||
                 DetourDetach(reinterpret_cast<PVOID*>(&original), now) || DetourTransactionCommit())
+                std::_Exit(3);
+        }
+    };
+
+    // Observe a real fence registration from the submission worker. The
+    // fixture then releases the producer or advances the clock, never both.
+    struct LeadSignal {
+        inline static LastCopyGate::Registration original{};
+        inline static std::atomic<DWORD> armedThread{};
+        inline static std::atomic<ID3D11Fence*> observedFence{};
+        inline static std::atomic<UINT64> observedValue{};
+        inline static HANDLE registered{};
+        wil::unique_handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+        static HRESULT STDMETHODCALLTYPE observe(ID3D11Fence* fence, UINT64 value, HANDLE completion) {
+            const auto result = original(fence, value, completion);
+            if (SUCCEEDED(result) && armedThread.load() == GetCurrentThreadId() && armedThread.exchange(0)) {
+                observedFence = fence;
+                observedValue = value;
+                SetEvent(registered);
+            }
+            return result;
+        }
+        explicit LeadSignal(ID3D11Fence* fence) {
+            require(event.get() != nullptr, "S1 registration signal");
+            registered = event.get();
+            original = reinterpret_cast<LastCopyGate::Registration>((*reinterpret_cast<void***>(fence))[9]);
+            checkDetour(DetourTransactionBegin());
+            checkDetour(DetourUpdateThread(GetCurrentThread()));
+            checkDetour(DetourAttach(reinterpret_cast<PVOID*>(&original), observe));
+            checkDetour(DetourTransactionCommit());
+        }
+        ~LeadSignal() {
+            if (DetourTransactionBegin() || DetourUpdateThread(GetCurrentThread()) ||
+                DetourDetach(reinterpret_cast<PVOID*>(&original), observe) || DetourTransactionCommit())
                 std::_Exit(3);
         }
     };
@@ -61,6 +106,36 @@ namespace {
 } // namespace
 
 namespace virtualdesktop_openxr {
+    enum class AutoCase { none, starvation, catchUp, leadReady, leadExpires, onlyB };
+    enum class LateB {
+        none,
+        pendingS1,
+        readyS1,
+        pendingBoth,
+        synthesisInBegin,
+        readyInBegin,
+        expiredInBegin,
+        throughS2,
+        pendingS2,
+        earlyPendingS2,
+        directS2,
+        split,
+        failedRead,
+        wake,
+        expiredWake,
+        tightWake,
+        tailWake,
+        graceReady,
+        graceSource,
+        graceWake,
+        graceBusy,
+        graceFailedRead,
+        ordinaryExpiry,
+        stagedExpiry,
+        stagedThroughS2,
+        pausedAfterBegin
+    };
+
     struct RuntimeFrameGenerationRegression {
         static void retainedStereo(const wchar_t* backend,
                                    const wchar_t* module,
@@ -73,7 +148,33 @@ namespace virtualdesktop_openxr {
                                    bool steady,
                                    bool warmup,
                                    bool slowEnd,
-                                   unsigned multiplier) {
+                                   AutoCase autoCase,
+                                   unsigned multiplier,
+                                   LateB late) {
+            const bool latePrevious = late != LateB::none;
+            const bool autoRecovery = autoCase != AutoCase::none;
+            const bool lead = autoCase == AutoCase::leadReady || autoCase == AutoCase::leadExpires;
+            const bool onlyB = autoCase == AutoCase::onlyB;
+            const bool expiredInBegin = late == LateB::expiredInBegin;
+            const bool failedRead = late == LateB::failedRead || late == LateB::graceFailedRead;
+            const bool replayStaged = late == LateB::ordinaryExpiry || late == LateB::stagedExpiry ||
+                                      late == LateB::stagedThroughS2 || late == LateB::pausedAfterBegin;
+            const bool tailWake = late == LateB::tailWake;
+            const bool duringWait = late == LateB::wake || late == LateB::expiredWake || late == LateB::tightWake ||
+                                    late == LateB::graceWake;
+            const bool readyS1 = late == LateB::readyS1 || late == LateB::readyInBegin || expiredInBegin ||
+                                 duringWait || late == LateB::graceReady || late == LateB::graceSource || replayStaged;
+            const bool pendingBoth = late == LateB::pendingBoth;
+            const bool directS2 = late == LateB::directS2;
+            const bool pendingS2 = late == LateB::pendingS2 || late == LateB::earlyPendingS2;
+            const bool split = late == LateB::split;
+            // At 4x a normal pending S1 skips before Begin. Hold the NR source
+            // until Begin to exercise the busy/error paths on an open S1.
+            const bool deferredProbe = multiplier == 4 && (late == LateB::graceBusy || late == LateB::graceFailedRead);
+            const bool synthesisInBegin = late == LateB::synthesisInBegin || late == LateB::readyInBegin ||
+                                          late == LateB::graceSource || expiredInBegin || directS2 || duringWait ||
+                                          deferredProbe;
+            const unsigned heldSlots = late == LateB::throughS2 || pendingS2 || directS2 || split ? 2 : 1;
             OpenXrRuntime runtime;
             BackendState sdk;
             BackendHooks hooks(backend, sdk, false);
@@ -92,6 +193,10 @@ namespace virtualdesktop_openxr {
                                                                               presentation.context.Get());
             auto& transport = *runtime.m_deliveryTransport;
             runtime.m_frameGenerationMode = multiplier;
+            if (latePrevious || autoRecovery) {
+                runtime.m_autoFgEnabled = true;
+                runtime.m_autoFgNextMode = multiplier;
+            }
             runtime.m_frameGeneration = std::make_unique<FrameGeneration>();
             runtime.m_fgEyeResolution = {eyeWidth, height};
             runtime.m_idealFrameDuration = 1. / 90;
@@ -142,8 +247,31 @@ namespace virtualdesktop_openxr {
             }
 
             ComPtr<ID3D11Fence> handoffFence;
+            std::optional<LastCopyGate> pending;
+            std::optional<ProducerHold> firstHold;
+            if (latePrevious) {
+                pending.emplace(source.gpu.device.Get(),
+                                presentation.device.Get(),
+                                presentation.context.Get(),
+                                directS2 ? 2 : multiplier,
+                                !pendingS2 && !split,
+                                duringWait || tailWake || late == LateB::graceBusy);
+                if (late == LateB::graceBusy)
+                    require(SetEvent(pending->resume.get()), "let any unexpected registration return");
+                pending->pauseTail = tailWake;
+                pending->armed = false;
+                // Group zero signalled one consumer value per image. Filter
+                // out the depth transport's independent read-done signal.
+                pending->startValue = multiplier + 1;
+                pending->finishFirst = readyS1 && !duringWait;
+            }
             success(presentation.device->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&handoffFence)),
                     "SDK End presentation-queue proof");
+            std::optional<LeadSignal> leadSignal;
+            if (lead)
+                leadSignal.emplace(handoffFence.Get());
+            std::atomic<DWORD> submissionThread{};
+            std::atomic<bool> enteredNative{};
             std::vector<Handoff> ends;
             ends.reserve(16);
             long long endingId{};
@@ -156,25 +284,113 @@ namespace virtualdesktop_openxr {
                 resumeChanged.notify_all();
             };
             sdk.observePhase = [&](char phase, long long id) {
-                if (slowEnd && phase == 'B' && id == 4) {
+                if (lead) {
+                    submissionThread = GetCurrentThreadId();
+                    if (id == multiplier)
+                        enteredNative = true;
+                }
+                if (phase == 'B' && failedRead && id == multiplier)
+                    pending->failNextWorkerRead = true;
+                if (phase == 'B' && ((slowEnd && id == 4) || (synthesisInBegin && id == multiplier))) {
                     std::unique_lock lock(resumeMutex);
                     enteredBegin = true;
                     resumeChanged.notify_all();
                     require(resumeChanged.wait_for(lock, 5s, [&] { return resume; }),
                             "first Begin waits for the fixture to release pending stereo");
+                    if (expiredInBegin)
+                        StereoClock::time =
+                            runtime.xrTimeToOvrTime(first + multiplier * period + period / 2 + 1'010'000);
+                    if (late == LateB::tightWake)
+                        StereoClock::time = runtime.xrTimeToOvrTime(first + multiplier * period + period / 2 - 500'000);
+                    if (directS2)
+                        StereoClock::time = runtime.xrTimeToOvrTime(first + (multiplier + 1) * period) + .001;
+                }
+                if (phase == 'B' && id == multiplier) {
+                    const auto target = first + multiplier * period;
+                    if (late == LateB::graceBusy)
+                        pending->observe = true;
+                    if (late == LateB::graceReady || late == LateB::graceSource || late == LateB::graceBusy ||
+                        late == LateB::graceFailedRead || late == LateB::ordinaryExpiry)
+                        StereoClock::time = runtime.xrTimeToOvrTime(target) + .006;
+                    if (late == LateB::stagedExpiry)
+                        StereoClock::time = runtime.xrTimeToOvrTime(target + period / 2 + 1'010'000);
+                    if (late == LateB::stagedThroughS2)
+                        StereoClock::time = runtime.xrTimeToOvrTime(target + period) + .001;
+                    if (late == LateB::pausedAfterBegin) {
+                        // Sample Begin inside S1's window, then deschedule the worker until B is due.
+                        StereoClock::time = runtime.xrTimeToOvrTime(target) + .006;
+                        StereoClock::advanceAfterSample = runtime.xrTimeToOvrTime(target + 3 * period) + .001;
+                    }
+                }
+                if (phase == 'E' && id == multiplier && late == LateB::graceBusy) {
+                    require(pending->witnessed && !pending->currentReady, "the worker probed the blocked S1 fence");
+                    require(pending->registrations == 0, "post-half S1 recovery must never start a copy wait");
+                    pending->observe = false;
                 }
                 if (phase == 'E')
                     endingId = id;
                 return ovrSuccess;
             };
+            std::chrono::steady_clock::time_point s1Start{};
+            double s1WallMs{};
             sdk.observeWait = [&](long long id) {
+                if (pending && multiplier < 4 && id == multiplier + 1)
+                    s1WallMs =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s1Start).count();
+                if (pending && id == multiplier + 1) {
+                    std::lock_guard lock(runtime.m_asyncSubmissionMutex);
+                    require(runtime.m_asyncSubmissionReady,
+                            "staged copies admit the next producer before the next Wait");
+                }
+                if (readyS1 && multiplier == 3 && id == multiplier + 1) {
+                    // The simulated SDK returns immediately. Give the ready
+                    // control an actually completed S2 as well as S1. The
+                    // earlyPendingS2 control holds this same copy through End.
+                    require(pending->tailValue == multiplier + 3 &&
+                                completed(pending->consumer.load(), pending->tailValue, 1000),
+                            "positive control must have S2 ready at the S2 decision");
+                }
+                if (split && id == multiplier + 1) {
+                    firstHold->finish();
+                    require(completed(pending->consumer.load(), multiplier + 2, 1000),
+                            "S1 completes inside S2 Wait while S2 remains blocked");
+                }
+                if (late == LateB::pendingS2 && id == multiplier + 1)
+                    StereoClock::time = runtime.xrTimeToOvrTime(first + id * period) + .001;
+                if (pending && !synthesisInBegin && id == (multiplier == 4 && !readyS1 ? multiplier + 1 : multiplier)) {
+                    const auto consumer = pending->consumer.load();
+                    require(consumer && pending->firstValue == multiplier + 2, "S1 consumer signal was queued");
+                    if (readyS1) {
+                        const auto value = consumer->GetCompletedValue();
+                        require(value >= pending->firstValue && value != UINT64_MAX,
+                                "positive control must have S1 ready on entry");
+                    } else if (!pendingBoth && !split)
+                        require(completed(consumer, multiplier + (pendingS2 ? 2 : 1), 1000),
+                                "earlier copies have completed ahead of the held role");
+                }
+                if (pending && !readyS1 && !tailWake && id == multiplier + heldSlots) {
+                    // The successor Wait must open with S1 still blocked. At
+                    // 4x the unready closed S1 can expire without a native call.
+                    const auto consumer = pending->consumer.load();
+                    const auto value = consumer ? consumer->GetCompletedValue() : UINT64_MAX;
+                    pending->release();
+                    const auto expected = multiplier + (pendingBoth ? 0 : (pendingS2 || split) ? 2 : 1);
+                    require(pending->inserted && pending->firstValue == multiplier + 2 &&
+                                (synthesisInBegin ? value <= expected : value == expected),
+                            "synthetic copy is pending at the successor Wait");
+                    require(completed(consumer, pending->tailValue, 1000),
+                            "all queued copies ready when the successor Wait returns");
+                }
                 if (catchUp && id == static_cast<long long>(multiplier + 1)) {
                     std::unique_lock lock(resumeMutex);
                     require(resumeChanged.wait_for(lock, 5s, [&] { return resume; }),
                             "test releases the second native slot");
                 }
-                const auto time = runtime.xrTimeToOvrTime(first + id * period) - .003;
+                const auto time = lead && id < multiplier ? runtime.xrTimeToOvrTime(first + (id - 3) * period)
+                                                          : runtime.xrTimeToOvrTime(first + id * period) - .003;
                 StereoClock::time = (std::max)(StereoClock::time.load(), time);
+                if (pending && multiplier < 4 && id == multiplier)
+                    s1Start = std::chrono::steady_clock::now();
             };
             sdk.observeLayers = [&](const ovrLayerHeader* const* layers, unsigned count) {
                 require(count == 1 && layers && layers[0], "a single stereo layer must reach each native End");
@@ -191,6 +407,12 @@ namespace virtualdesktop_openxr {
                 ends.push_back(handoff);
                 success(presentation.context->Signal(handoffFence.Get(), ends.size()), "native End GPU marker");
                 presentation.context->Flush();
+                if (pending && endingId == multiplier - 1) {
+                    // The S2 wake case starts after the next S1 expires.
+                    StereoClock::time =
+                        runtime.xrTimeToOvrTime(first + multiplier * period + (tailWake ? period / 2 : 0)) +
+                        (late == LateB::ordinaryExpiry ? -.001 : .001);
+                }
                 if (slowEnd && endingId == 4) {
                     // S1 has just been submitted. Model a long native End
                     // during which the queued S3 copy can finish.
@@ -201,6 +423,12 @@ namespace virtualdesktop_openxr {
             std::optional<ProducerHold> slow;
             auto stop = MakeScopeGuard([&] {
                 try {
+                    if (firstHold && firstHold->armed)
+                        firstHold->finish();
+                    if (pending && pending->resume)
+                        SetEvent(pending->resume.get());
+                    if (pending)
+                        pending->release();
                     if (slow)
                         slow->finish();
                     resumeNative();
@@ -214,6 +442,7 @@ namespace virtualdesktop_openxr {
             FinalProjectionInput input;
             input.period = period;
             input.nrEnabled = nr;
+            input.observeAutoDeadline = lead;
             const std::array<std::vector<uint8_t>, 5> colours{scene(0), scene(8), scene(16), scene(24), scene(32)};
             for (unsigned eye = 0; eye < 2; ++eye) {
                 auto& view = input.views[eye];
@@ -272,12 +501,25 @@ namespace virtualdesktop_openxr {
                 return layer;
             };
 
+            const auto finishInput = [&] {
+                ComPtr<ID3D11Fence> settled;
+                success(source.device->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&settled)),
+                        "create source readiness witness");
+                success(source.context->Signal(settled.Get(), 1), "source finishes both pending inputs");
+                source.context->Flush();
+                require(completed(settled.Get(), 1), "the current stereo and depth become ready");
+            };
             for (unsigned group = 0; group < (consecutive ? 4u : 3u); ++group) {
                 const bool primeGroup = warmup && group == 0;
                 const auto native = warmup ? (group ? 1 + multiplier * (group - 1) : 0) : multiplier * group;
                 const auto priorEnds = ends.size();
                 const unsigned groupSlots = primeGroup ? 1u : multiplier;
                 auto reservation = cadence.reserve(0, first + native * period, period, groupSlots, native);
+                if (latePrevious || autoRecovery) {
+                    reservation.autoMode = multiplier;
+                    reservation.autoGameplay = true;
+                    reservation.autoNrEnabled = nr;
+                }
                 if (historyChange && group)
                     ++reservation.historyEpoch;
                 const auto previous = input.time;
@@ -287,29 +529,64 @@ namespace virtualdesktop_openxr {
                 require(input.slots.count == groupSlots, "all configured presentation slots are reserved");
                 input.colour[0] = input.colour[1] = source.texture(&colours[group + 1]);
                 const bool gated = !steady && (group == 1 || (consecutive && group == 2));
-                const unsigned skipped = gated && groupSlots == 4 && !preDeadline && !slowEnd ? 2u : 0u;
+                const bool checkLateB = latePrevious && group == 1;
+                const bool releaseInBegin = checkLateB && synthesisInBegin;
+                const bool pendingS1 = checkLateB && !readyS1;
+                const unsigned skipped = gated && onlyB                                                  ? 3u
+                                         : pendingS1 && multiplier == 4 && !deferredProbe                ? 1u
+                                         : gated && groupSlots == 4 && !lead && !preDeadline && !slowEnd ? 2u
+                                                                                                         : 0u;
                 const bool lateEnd = gated && slowEnd;
-                const unsigned expectedSlots = groupSlots - skipped - (lateEnd ? 1u : 0u);
-                if (gated)
+                const bool paused = checkLateB && late == LateB::pausedAfterBegin;
+                const unsigned omittedAfterFirst = paused ? 2u : lateEnd ? 1u : 0u;
+                const unsigned expectedSlots = groupSlots - skipped - omittedAfterFirst;
+                if (gated || releaseInBegin)
                     slow.emplace(source);
                 std::unique_lock producer(runtime.m_fgContextMutex);
                 OwnedFrameTransaction ticket;
                 success(runtime.m_frameGeneration->capture(input, ticket), "capture changing real projection");
+                if (checkLateB)
+                    require(runtime.m_frameGeneration->copyStatus(ticket, FrameGenerationRole::synthetic1) ==
+                                VDXRFG_E_REJECTED,
+                            "an unqueued copy is not a live GPU dependency");
                 require((ticket.ticket.prime != 0) == primeGroup &&
                             ticket.ticket.previous_serial + 1 == ticket.ticket.current_serial,
                         "ticket contains the expected live prime or consecutive pair");
                 const auto full = static_cast<ID3D12Fence*>(ticket.ticket.output_ready_fence);
                 const auto fullValue = ticket.ticket.output_ready_value;
+                const auto s1Value = ticket.firstSynthetic.fence ? ticket.firstSynthetic.value : fullValue;
                 auto layer = layerFor(group, ticket.ticket.bank);
                 if (withDepth)
                     runtime.m_fgDepthPresentationBanks[ticket.ticket.bank].token = ticket.ticket.token;
-                if (!gated)
+                if (!gated && !releaseInBegin)
                     source.gpu.wait(full, fullValue);
                 else
                     require(slow->after->GetCompletedValue() == 0 && full->GetCompletedValue() < fullValue,
                             "slow current pair is still pending before publication");
-                StereoClock::time = runtime.xrTimeToOvrTime(reservation.firstTarget + skipped * period) +
-                                    (gated && !preDeadline && !slowEnd ? .001 : -.003);
+                if (checkLateB && withDepth) {
+                    // The full FG fence does not cover the later depth commands.
+                    // Isolate the copy dependency from deferred input recovery.
+                    finishInput();
+                    require(transport.fgDepthReady(runtime.m_fgDepthDelivery[ticket.ticket.bank]),
+                            "depth input precedes the late-B copy test");
+                }
+                if (lead && group <= 1) {
+                    StereoClock::time = runtime.xrTimeToOvrTime(reservation.firstTarget - 3 * period);
+                    if (gated) {
+                        require(!ends.empty() && ends.back().submitTime <= StereoClock::time.load(),
+                                "early S1 lead must follow the preceding B without rewinding time");
+                        LeadSignal::armedThread = submissionThread.load();
+                    }
+                } else if (!checkLateB) {
+                    StereoClock::time = runtime.xrTimeToOvrTime(reservation.firstTarget + skipped * period) +
+                                        (gated && !preDeadline && !slowEnd ? .001 : -.003);
+                }
+                if (checkLateB && split)
+                    firstHold.emplace(presentation.device.Get(), presentation.context.Get(), source.gpu.device.Get());
+                if (checkLateB && pendingBoth)
+                    success(presentation.context->Wait(pending->held.Get(), 1), "hold both real and synthetic copies");
+                if (checkLateB)
+                    pending->armed = true; // After the previous group's pixel readback, before publishing B.
                 {
                     std::lock_guard lock(runtime.m_asyncSubmissionMutex);
                     runtime.m_fgReservationForSubmission = reservation;
@@ -325,15 +602,24 @@ namespace virtualdesktop_openxr {
                     slow->finish();
                     slow.reset();
                     source.gpu.wait(full, fullValue);
-                    ComPtr<ID3D11Fence> settled;
-                    success(source.device->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&settled)),
-                            "create source readiness witness");
-                    success(source.context->Signal(settled.Get(), 1), "source finishes both pending inputs");
-                    source.context->Flush();
-                    require(completed(settled.Get(), 1), "the current stereo and depth become ready");
+                    finishInput();
                     resumeNative();
                 };
-                if (lateEnd) {
+                if (gated && lead) {
+                    require(WaitForSingleObject(leadSignal->event.get(), 2000) == WAIT_OBJECT_0,
+                            "early Auto S1 uses a completion event with the producer still gated");
+                    const auto fence = LeadSignal::observedFence.load();
+                    require(!enteredNative && fence && LeadSignal::observedValue == s1Value &&
+                                fence->GetCompletedValue() < s1Value,
+                            "pending S1 value registered before native Wait or Begin");
+                    require(slow->after->GetCompletedValue() == 0, "registration precedes producer progress");
+                    if (autoCase == AutoCase::leadReady)
+                        makeInputReady();
+                    else
+                        // Freeze one microsecond beyond the one-period allowance.
+                        StereoClock::time = runtime.xrTimeToOvrTime(reservation.firstTarget - 2 * period + 1'000);
+                }
+                if (lateEnd || releaseInBegin) {
                     {
                         std::unique_lock lock(resumeMutex);
                         require(resumeChanged.wait_for(lock, 3s, [&] { return enteredBegin; }),
@@ -343,21 +629,52 @@ namespace virtualdesktop_openxr {
                             "the interim late-input classification is genuine");
                     makeInputReady();
                 }
-                if (gated && !lateEnd) {
+                if (checkLateB && (duringWait || tailWake)) {
+                    require(WaitForSingleObject(pending->registered.get(), 3000) == WAIT_OBJECT_0,
+                            "the selected copy registers a completion event");
+                    const auto expectedPrior = priorEnds + (tailWake ? 1u : 0u);
+                    require(ends.size() == expectedPrior, "registration precedes the intended handoff");
+                    // Presenter is paused after registration. The producer
+                    // must already be admitted and able to take its own lock.
+                    std::unique_lock nextProducer(runtime.m_fgContextMutex, std::try_to_lock);
+                    require(nextProducer.owns_lock(), "copy registration still holds the producer lock");
+                    {
+                        std::lock_guard state(runtime.m_asyncSubmissionMutex);
+                        require(runtime.m_asyncSubmissionReady, "admission precedes the wait");
+                    }
+                    pending->release();
+                    require(completed(pending->consumer.load(), pending->tailValue, 1000),
+                            "the queued synthetic copies finish before the worker resumes");
+                    if (late == LateB::graceWake)
+                        StereoClock::time = runtime.xrTimeToOvrTime(reservation.firstTarget) + .006;
+                    if (late == LateB::expiredWake)
+                        StereoClock::time = runtime.xrTimeToOvrTime(reservation.firstTarget + period / 2 + 1'010'000);
+                    require(SetEvent(pending->resume.get()), "deliver the completion to the worker");
+                    require(sdk.waitFor([&] { return ends.size() > expectedPrior; }),
+                            "the worker hands off the selected image independently of the admitted producer");
+                    require(pending->registrations == 1, "one registration for the selected consumer value");
+                }
+                if (gated && !lateEnd && autoCase != AutoCase::leadReady) {
                     require(sdk.waitFor([&] { return ends.size() > priorEnds; }),
                             "first eligible native slot still presents promptly");
-                    const bool progressed = completed(handoffFence.Get(), priorEnds + 1, 1000);
+                    const bool progressed = !onlyB && completed(handoffFence.Get(), priorEnds + 1, 1000);
                     require(slow->after->GetCompletedValue() == 0 && full->GetCompletedValue() < fullValue,
                             "NR-backed input remains gated at the first missed presentation deadline");
                     if (nr && !historyChange) {
-                        require(progressed, "late NR must not block the presentation queue before replay");
-                        const unsigned replayed = catchUp ? 1u : expectedSlots;
+                        require(onlyB || progressed, "late NR must not block the presentation queue before replay");
+                        const unsigned replayed = catchUp ? 1u : autoRecovery ? expectedSlots - 1 : expectedSlots;
                         require(sdk.waitFor([&] { return ends.size() >= priorEnds + replayed; }),
                                 "every missed slot presents the retained frame");
                         require(completed(handoffFence.Get(), priorEnds + replayed, 1000) &&
                                     slow->after->GetCompletedValue() == 0 && full->GetCompletedValue() < fullValue,
                                 "all replay markers complete while the current NR pair and copies remain pending");
-                        const auto& committed = ends[warmup ? 0u : multiplier - 1];
+                        if (autoRecovery && !catchUp) {
+                            require(sdk.waitFor([&] { return ends.size() >= priorEnds + expectedSlots; }),
+                                    "Auto submits a fresh B behind the GPU dependency without a CPU wait");
+                            require(handoffFence->GetCompletedValue() == priorEnds + replayed,
+                                    "only B waits for the new NR pair");
+                        }
+                        const auto& committed = ends[autoRecovery ? priorEnds - 1 : warmup ? 0u : multiplier - 1];
                         if (preDeadline) {
                             require(ends[priorEnds].submitTime < runtime.xrTimeToOvrTime(reservation.firstTarget),
                                     "a pending NR frame can reuse the last pair during the native render lead");
@@ -406,7 +723,39 @@ namespace virtualdesktop_openxr {
                         slow.reset();
                     }
                 }
+                if (checkLateB && failedRead) {
+                    {
+                        std::unique_lock lock(runtime.m_asyncSubmissionMutex);
+                        require(runtime.m_asyncSubmissionCondVar.wait_for(
+                                    lock, 2s, [&] { return runtime.m_asyncSubmissionError != nullptr; }),
+                                "failed post-Begin fence read must stop the worker");
+                        require(!pending->failNextWorkerRead && !runtime.m_asyncSubmissionReady &&
+                                    runtime.m_fgFailedTransaction.ticket.token && ends.size() == priorEnds,
+                                "failure must retain the ticket and close admission without replaying");
+                    }
+                    pending->armed = false;
+                    pending->release();
+                    runtime.m_asyncSubmissionThread.join();
+                    require(completed(pending->consumer.load(), pending->tailValue, 1000),
+                            "the real GPU queue drains after the injected read failure");
+                    require(!runtime.m_frameGeneration->initialized() &&
+                                runtime.m_frameGeneration->shutdown() == VDXRFG_E_POISONED,
+                            "the failed read must leave the graph poisoned after the fault clears");
+                    runtime.m_frameGeneration.reset();
+                    std::cout << "PASS: failed consumer fence read aborts late-B recovery before End\n";
+                    return;
+                }
                 const bool ended = sdk.waitFor([&] { return ends.size() >= priorEnds + expectedSlots; });
+                if (checkLateB) {
+                    pending->armed = false;
+                    if (!ended) {
+                        pending->release();
+                        std::lock_guard state(runtime.m_asyncSubmissionMutex);
+                        if (runtime.m_asyncSubmissionError)
+                            std::rethrow_exception(runtime.m_asyncSubmissionError);
+                    }
+                    require(ended, "late S1 blocked the next native Wait behind its copy");
+                }
                 if (!ended && slowEnd) {
                     {
                         std::lock_guard lock(sdk.mutex);
@@ -430,8 +779,16 @@ namespace virtualdesktop_openxr {
                             "all selected slots and queued owners retire without worker failure");
                 }
                 require(ends.size() == priorEnds + expectedSlots, "expired 4x slots cannot submit extra Ends");
+                if (gated && autoRecovery && skipped) {
+                    for (unsigned slot = 0; slot < skipped; ++slot) {
+                        const auto id = static_cast<long long>(native + slot);
+                        require(std::find(sdk.waitedIds.begin(), sdk.waitedIds.end(), id) == sdk.waitedIds.end() &&
+                                    std::find(sdk.begunIds.begin(), sdk.begunIds.end(), id) == sdk.begunIds.end(),
+                                "expired synthetic slots must not open native cycles before B");
+                    }
+                }
                 for (unsigned slot = 0; slot < expectedSlots; ++slot) {
-                    const auto expectedId = native + skipped + slot + (lateEnd && slot ? 1u : 0u);
+                    const auto expectedId = native + skipped + slot + (slot ? omittedAfterFirst : 0u);
                     require(ends[priorEnds + slot].id == expectedId,
                             "remaining native IDs retain their original ordering");
                 }
@@ -443,7 +800,48 @@ namespace virtualdesktop_openxr {
                                 std::find(sdk.begunIds.begin(), sdk.begunIds.end(), 5) == sdk.begunIds.end(),
                             "expired S2 has no native Wait or Begin after the slow S1 End");
                 }
-                if (group == 0 || steady) {
+                if (releaseInBegin && readyS1)
+                    require(pending->firstValue == multiplier + 2, "the late source actually reached S1 copy");
+                if (checkLateB &&
+                    (late == LateB::graceReady || late == LateB::graceSource || late == LateB::graceWake)) {
+                    const auto sent = runtime.ovrTimeToXrTime(ends[priorEnds].submitTime);
+                    const auto midpoint = reservation.firstTarget + period / 2;
+                    require(midpoint <= sent && sent < midpoint + 1'000'000,
+                            "fresh S1 must land inside the grace window");
+                }
+                if (pendingS1 || (checkLateB && (expiredInBegin || late == LateB::expiredWake || replayStaged))) {
+                    if (multiplier < 4 || replayStaged || deferredProbe) {
+                        const auto begin = pendingS2 ? 1u : 0u;
+                        const auto& last = ends[priorEnds + begin - 1];
+                        if (pendingS2)
+                            require(last.layer.EyeFov.ColorTexture[0] ==
+                                        runtime.m_fgPresentationBanks[0][0].ovrSwapchain,
+                                    "S1 is still delivered when only S2 is held");
+                        for (unsigned index = begin; index < heldSlots; ++index) {
+                            const auto& held = ends[priorEnds + index];
+                            const auto bytes = withDepth ? sizeof(ovrLayerEyeFovDepth) : sizeof(ovrLayerEyeFov);
+                            require(held.colourIndex == last.colourIndex && held.depthIndex == last.depthIndex &&
+                                        !std::memcmp(&held.layer, &last.layer, bytes),
+                                    "recovery repeats the most recent intact stereo projection and pose");
+                        }
+                    } else {
+                        require(std::find(sdk.waitedIds.begin(), sdk.waitedIds.end(), native) == sdk.waitedIds.end() &&
+                                    std::find(sdk.begunIds.begin(), sdk.begunIds.end(), native) == sdk.begunIds.end(),
+                                "an unopened expired 4x S1 must have no Wait or Begin");
+                    }
+                    if (paused) {
+                        for (auto id : {native + 1, native + 2})
+                            require(std::find(sdk.waitedIds.begin(), sdk.waitedIds.end(), id) == sdk.waitedIds.end() &&
+                                        std::find(sdk.begunIds.begin(), sdk.begunIds.end(), id) == sdk.begunIds.end(),
+                                    "a pause after Begin must not reopen expired S2 or S3");
+                    }
+                    for (unsigned slot = paused ? multiplier - 1 : heldSlots; slot + 1 < multiplier; ++slot) {
+                        const auto role = slot == 2 ? 3u : slot;
+                        require(ends[priorEnds + slot - skipped].layer.EyeFov.ColorTexture[0] ==
+                                    runtime.m_fgPresentationBanks[0][role].ovrSwapchain,
+                                "S1 recovery retains the later generated roles");
+                    }
+                } else if (group == 0 || steady || (autoRecovery && (!gated || autoCase == AutoCase::leadReady))) {
                     const auto& presentationBank = runtime.m_fgPresentationBanks[0];
                     for (unsigned slot = 0; slot + 1 < groupSlots; ++slot) {
                         const unsigned role = slot == 2 ? 3u : slot;
@@ -452,10 +850,14 @@ namespace virtualdesktop_openxr {
                                 "healthy delivery submits every intended synthetic role before B");
                     }
                 }
-                if (gated && catchUp)
+                if (gated && catchUp && autoRecovery && multiplier >= 3)
+                    require(ends[priorEnds + 1].layer.EyeFov.ColorTexture[0] ==
+                                runtime.m_fgPresentationBanks[0][1].ovrSwapchain,
+                            "Auto can deliver a ready S2 after an S1 replay");
+                else if (gated && catchUp)
                     require(ends[priorEnds + 1].layer.EyeFov.SensorSampleTime == layer.EyeFov.SensorSampleTime,
                             "fresh B takes over at the next slot once input is ready");
-                if (!gated || catchUp || lateEnd) {
+                if (!gated || catchUp || lateEnd || autoRecovery) {
                     const auto& last = ends[priorEnds + expectedSlots - 1];
                     require(last.layer.EyeFov.SensorSampleTime == layer.EyeFov.SensorSampleTime,
                             "fresh current real frame appears after release");
@@ -483,8 +885,11 @@ namespace virtualdesktop_openxr {
                     }
                 }
             }
+            if (latePrevious && multiplier < 4)
+                std::cout << "S1_WALL_MS " << s1WallMs << '\n';
             std::cout << "PASS: production " << multiplier << "x worker "
-                      << (steady || !nr   ? "retains ordinary FG behavior"
+                      << (latePrevious    ? "keeps the next native slot independent of overdue S1"
+                          : steady || !nr ? "retains ordinary FG behavior"
                           : historyChange ? "uses the current frame after a history change"
                           : slowEnd       ? "recovers 4x input then skips the expired S2 native cycle"
                                           : "replays completed stereo and returns to fresh delivery")
@@ -497,30 +902,117 @@ int wmain(int argc, wchar_t** argv) {
     try {
         require(argc == 4 || argc == 5,
                 "usage: nr_fg_retained_stereo_regression OVRNULL_DIRECTORY FG_DLL "
-                "colour|depth|consecutive|catch-up|pre-deadline|history-change|nr-off|steady|warmup|slow-end [2|3|4]");
+                "colour|depth|consecutive|catch-up|auto-starvation|auto-colour|auto-catch|auto-lead|auto-expiry|auto-"
+                "only-b|"
+                "pre-deadline|history-change|nr-off|steady|warmup|slow-end|"
+                "late-b-nr-on|late-b-nr-off|late-b-depth|late-b-ready-on|late-b-ready-off|"
+                "late-b-both-on|late-b-both-off|late-b-begin|late-b-begin-on|late-b-begin-ready|"
+                "late-b-begin-expired|late-b-tail-on|late-b-tail-off|late-b-tail-s2|late-b-tail-direct|"
+                "late-b-tail-split|late-b-tail-early|late-b-ready-depth|late-b-failed-read|"
+                "late-b-begin-wake|late-b-begin-expired-wake|late-b-begin-tight-wake|late-b-tail-wake|"
+                "late-b-begin-grace-ready|late-b-begin-grace-source|late-b-begin-grace-wake|"
+                "late-b-begin-grace-ready-off|late-b-begin-grace-busy|late-b-begin-grace-busy-off|"
+                "late-b-begin-grace-failed-read|late-b-begin-ordinary-expiry|late-b-begin-staged-expiry|"
+                "late-b-tail-staged|late-b-paused-after-begin [2|3|4]");
         const std::wstring mode = argv[3];
+        using virtualdesktop_openxr::LateB;
+        LateB late = LateB::none;
+        if (mode == L"late-b-nr-on" || mode == L"late-b-nr-off" || mode == L"late-b-depth")
+            late = LateB::pendingS1;
+        if (mode == L"late-b-ready-on" || mode == L"late-b-ready-off" || mode == L"late-b-ready-depth")
+            late = LateB::readyS1;
+        if (mode == L"late-b-both-on" || mode == L"late-b-both-off")
+            late = LateB::pendingBoth;
+        if (mode == L"late-b-begin" || mode == L"late-b-begin-on")
+            late = LateB::synthesisInBegin;
+        if (mode == L"late-b-begin-ready")
+            late = LateB::readyInBegin;
+        if (mode == L"late-b-begin-expired")
+            late = LateB::expiredInBegin;
+        if (mode == L"late-b-begin-wake")
+            late = LateB::wake;
+        if (mode == L"late-b-begin-expired-wake")
+            late = LateB::expiredWake;
+        if (mode == L"late-b-begin-tight-wake")
+            late = LateB::tightWake;
+        if (mode == L"late-b-begin-grace-ready" || mode == L"late-b-begin-grace-ready-off")
+            late = LateB::graceReady;
+        if (mode == L"late-b-begin-grace-source")
+            late = LateB::graceSource;
+        if (mode == L"late-b-begin-grace-wake")
+            late = LateB::graceWake;
+        if (mode == L"late-b-begin-grace-busy" || mode == L"late-b-begin-grace-busy-off")
+            late = LateB::graceBusy;
+        if (mode == L"late-b-begin-grace-failed-read")
+            late = LateB::graceFailedRead;
+        if (mode == L"late-b-begin-ordinary-expiry")
+            late = LateB::ordinaryExpiry;
+        if (mode == L"late-b-begin-staged-expiry")
+            late = LateB::stagedExpiry;
+        if (mode == L"late-b-tail-staged")
+            late = LateB::stagedThroughS2;
+        if (mode == L"late-b-tail-on" || mode == L"late-b-tail-off")
+            late = LateB::throughS2;
+        if (mode == L"late-b-tail-s2")
+            late = LateB::pendingS2;
+        if (mode == L"late-b-tail-early")
+            late = LateB::earlyPendingS2;
+        if (mode == L"late-b-tail-wake")
+            late = LateB::tailWake;
+        if (mode == L"late-b-tail-direct")
+            late = LateB::directS2;
+        if (mode == L"late-b-tail-split")
+            late = LateB::split;
+        if (mode == L"late-b-failed-read")
+            late = LateB::failedRead;
+        if (mode == L"late-b-paused-after-begin")
+            late = LateB::pausedAfterBegin;
+        const bool latePrevious = late != LateB::none;
         const unsigned multiplier = argc == 5 ? std::stoul(argv[4]) : 3;
         require(multiplier >= 2 && multiplier <= 4, "supported multiplier");
-        require(mode == L"colour" || mode == L"depth" || mode == L"consecutive" || mode == L"catch-up" ||
-                    mode == L"pre-deadline" || mode == L"history-change" || mode == L"nr-off" || mode == L"steady" ||
-                    mode == L"warmup" || mode == L"slow-end",
+        using virtualdesktop_openxr::AutoCase;
+        const auto autoCase = mode == L"auto-starvation" || mode == L"auto-colour" ? AutoCase::starvation
+                              : mode == L"auto-catch"                              ? AutoCase::catchUp
+                              : mode == L"auto-lead"                               ? AutoCase::leadReady
+                              : mode == L"auto-expiry"                             ? AutoCase::leadExpires
+                              : mode == L"auto-only-b"                             ? AutoCase::onlyB
+                                                                                   : AutoCase::none;
+        const bool autoRecovery = autoCase != AutoCase::none;
+        require(autoCase != AutoCase::onlyB || multiplier == 4, "only 4x can skip all unopened synthetic slots");
+        require(autoRecovery || mode == L"colour" || mode == L"depth" || mode == L"consecutive" ||
+                    mode == L"catch-up" || mode == L"pre-deadline" || mode == L"history-change" || mode == L"nr-off" ||
+                    mode == L"steady" || mode == L"warmup" || mode == L"slow-end" || latePrevious,
                 "valid regression mode");
         require(multiplier != 4 || (mode != L"catch-up" && mode != L"history-change"),
                 "four-slot expiration is exercised separately from partial recovery");
         require(mode != L"slow-end" || multiplier == 4, "slow-end requires the 4x closed-slot scheduler");
+        require(late != LateB::pausedAfterBegin || multiplier == 4, "S2 and S3 skip requires 4x");
+        require(mode.find(L"late-b-begin") != 0 || multiplier != 4 || late == LateB::graceReady ||
+                    mode == L"late-b-begin-grace-busy" || late == LateB::graceFailedRead ||
+                    late == LateB::ordinaryExpiry || late == LateB::stagedExpiry,
+                "4x can skip an unopened S1 before Begin");
+        require(late != LateB::failedRead || multiplier < 4, "4x skips the unopened S1");
+        require(mode.find(L"late-b-tail") != 0 || multiplier == 3, "only 3x has an obligatory S2 after overdue S1");
         virtualdesktop_openxr::RuntimeFrameGenerationRegression::retainedStereo(
             argv[1],
             argv[2],
-            mode != L"nr-off",
-            mode == L"depth" || mode == L"consecutive" || mode == L"catch-up" || mode == L"warmup",
-            mode == L"consecutive",
+            mode != L"nr-off" && mode != L"late-b-nr-off" && mode != L"late-b-ready-off" &&
+                mode != L"late-b-both-off" && mode != L"late-b-begin" && mode != L"late-b-tail-off" &&
+                late != LateB::readyInBegin && late != LateB::expiredInBegin && late != LateB::directS2 &&
+                late != LateB::graceSource && late != LateB::ordinaryExpiry &&
+                mode != L"late-b-begin-grace-ready-off" && mode != L"late-b-begin-grace-busy-off",
+            (autoRecovery && mode != L"auto-colour") || mode == L"depth" || mode == L"consecutive" ||
+                mode == L"catch-up" || mode == L"warmup" || mode == L"late-b-depth" || mode == L"late-b-ready-depth",
+            mode == L"consecutive" || autoCase == AutoCase::starvation,
             mode == L"history-change",
-            mode == L"catch-up",
-            mode == L"pre-deadline",
-            mode == L"steady" || (mode == L"nr-off" && multiplier == 4),
+            mode == L"catch-up" || mode == L"auto-catch",
+            mode == L"pre-deadline" || (mode == L"auto-catch" && multiplier == 4),
+            mode == L"steady" || (mode == L"nr-off" && multiplier == 4) || latePrevious,
             mode == L"warmup",
             mode == L"slow-end",
-            multiplier);
+            autoCase,
+            multiplier,
+            late);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

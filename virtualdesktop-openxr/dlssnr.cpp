@@ -34,6 +34,9 @@
 #include "PairCaptureNrSources.h"
 #include "PairCaptureNrModules.h"
 #include "utils.h"
+#include "game_profiles.h"
+#include "nr_fp8_private.h"
+#include "nr_model_weights.h"
 
 #define NVSDK_NGX_Parameter_DLSSNR_Width "DLSSNR.Width"
 #define NVSDK_NGX_Parameter_DLSSNR_Height "DLSSNR.Height"
@@ -79,8 +82,11 @@
 
 namespace ngx {
 
+    using virtualdesktop_openxr::NrWeights;
+
     const bool forceManualLoad = false;
     wil::unique_hmodule dlssnrModule;
+    NrWeights loadedWeights{NrWeights::StockB};
     using InitExt = NVSDK_NGX_Result(NVSDK_CONV*)(
         unsigned long long, const wchar_t*, ID3D12Device*, NVSDK_NGX_Version, const NVSDK_NGX_Parameter*);
     InitExt Init_Ext{nullptr};
@@ -90,6 +96,10 @@ namespace ngx {
     // an opted-in early owner retains it across outstanding or replayable application lists.
     std::mutex modelOwnerMutex;
     bool lateSessionOwnsModel{};
+    bool strongBAdmissionFailed{};
+    bool fp8AdmissionFailed{};
+    std::atomic_bool directModelQuarantined{};
+    std::atomic_bool lateModelRejected{};
     IUnknown* beforeSrDeviceIdentity{}; // Owns a process-lifetime reference after successful early Init.
     auto NVSDK_NGX_D3D12_CreateFeature = &::NVSDK_NGX_D3D12_CreateFeature;
     auto NVSDK_NGX_D3D12_ReleaseFeature = &::NVSDK_NGX_D3D12_ReleaseFeature;
@@ -98,6 +108,7 @@ namespace ngx {
     struct ImportPatch {
         PVOID* slot;
         PVOID original;
+        PVOID replacement;
     };
     std::vector<ImportPatch> moduleNameImports;
 
@@ -110,6 +121,16 @@ namespace ngx {
                                 &runtime)) {
             OutputDebugStringA("VDXR: could not retain runtime after NR cleanup failure\n");
         }
+    }
+
+    // A failed opaque Init or incomplete import rollback may leave callbacks and retained device state.
+    // Keep those owners for the process and never try Init on that dispatch again.
+    void quarantineDirectModel(ID3D12Device* device = nullptr) noexcept {
+        if (device)
+            device->AddRef();
+        retainRuntimeOnCleanupFailure();
+        (void)dlssnrModule.release();
+        directModelQuarantined.store(true, std::memory_order_release);
     }
 
     // Spoof only this NR module's import, rather than changing Kernel32 code for every thread in the host.
@@ -140,9 +161,8 @@ namespace ngx {
             DWORD protection;
             CHECK_MSG(VirtualProtect(patch.slot, sizeof(PVOID), PAGE_READWRITE, &protection),
                       "Cannot restore NR import protection");
-            const bool restored = InterlockedCompareExchangePointer(
-                                      patch.slot, patch.original, reinterpret_cast<PVOID>(&nrGetModuleFileNameW)) ==
-                                  reinterpret_cast<PVOID>(&nrGetModuleFileNameW);
+            const bool restored =
+                InterlockedCompareExchangePointer(patch.slot, patch.original, patch.replacement) == patch.replacement;
             // A later importer may still call our shim. Preserve its slot and retain both modules on failure.
             if (restored) {
                 moduleNameImports.pop_back();
@@ -154,27 +174,44 @@ namespace ngx {
         }
     }
 
-    void installModuleNameImports(HMODULE module) {
-        std::vector<ImportPatch> imports;
-        CHECK_MSG(DetourEnumerateImportsEx(module,
-                                           &imports,
-                                           nullptr,
-                                           [](PVOID context, DWORD, LPCSTR name, PVOID* slot) -> BOOL {
-                                               if (name && slot && std::string_view(name) == "GetModuleFileNameW") {
-                                                   static_cast<std::vector<ImportPatch>*>(context)->push_back(
-                                                       {slot, *slot});
-                                               }
-                                               return TRUE;
-                                           }),
+    void installModuleNameImports(HMODULE module, bool selectedFp8) {
+        struct ImportRequest {
+            std::vector<ImportPatch> imports;
+            FARPROC getProcAddressReplacement{};
+        } request{{}, selectedFp8 ? fp8.getProcAddress : nullptr};
+        CHECK_MSG(DetourEnumerateImportsEx(
+                      module,
+                      &request,
+                      nullptr,
+                      [](PVOID context, DWORD, LPCSTR name, PVOID* slot) -> BOOL {
+                          if (!name || !slot)
+                              return TRUE;
+                          auto& request = *static_cast<ImportRequest*>(context);
+                          if (std::string_view(name) == "GetModuleFileNameW") {
+                              request.imports.push_back({slot, *slot, reinterpret_cast<PVOID>(&nrGetModuleFileNameW)});
+                          } else if (request.getProcAddressReplacement && std::string_view(name) == "GetProcAddress") {
+                              request.imports.push_back(
+                                  {slot, *slot, reinterpret_cast<PVOID>(request.getProcAddressReplacement)});
+                          }
+                          return TRUE;
+                      }),
                   "Cannot enumerate NR imports");
-        moduleNameImports.reserve(imports.size());
-        for (const auto& patch : imports) {
+        if (selectedFp8) {
+            const auto queryImport =
+                std::find_if(request.imports.begin(), request.imports.end(), [&](const auto& patch) {
+                    return patch.replacement == reinterpret_cast<PVOID>(fp8.getProcAddress);
+                });
+            CHECK_MSG(queryImport != request.imports.end() &&
+                          queryImport->original == reinterpret_cast<PVOID>(&GetProcAddress),
+                      "FP8 NR provider is missing the original GetProcAddress import");
+        }
+        moduleNameImports.reserve(request.imports.size());
+        for (const auto& patch : request.imports) {
             DWORD protection;
             CHECK_MSG(VirtualProtect(patch.slot, sizeof(PVOID), PAGE_READWRITE, &protection),
                       "Cannot update NR import protection");
-            const bool installed = InterlockedCompareExchangePointer(patch.slot,
-                                                                     reinterpret_cast<PVOID>(&nrGetModuleFileNameW),
-                                                                     patch.original) == patch.original;
+            const bool installed =
+                InterlockedCompareExchangePointer(patch.slot, patch.replacement, patch.original) == patch.original;
             if (installed) {
                 moduleNameImports.push_back(patch);
             }
@@ -185,26 +222,75 @@ namespace ngx {
         }
     }
 
-    void loadModule(const std::filesystem::path& path) {
+    struct StrongBPackage {
+        const wchar_t* directory;
+        std::array<UCHAR, 32> digest;
+    };
+
+    const StrongBPackage* strongBPackage(NrWeights weights) {
+        static constexpr StrongBPackage nba{L"strongb-nba",
+                                            {0x84, 0xdc, 0x67, 0x7c, 0xe5, 0x05, 0x92, 0xc0, 0x25, 0x0f, 0xa4,
+                                             0x8b, 0xe7, 0xd0, 0x65, 0xcc, 0x9f, 0x33, 0x1d, 0xee, 0x28, 0x1d,
+                                             0x7f, 0xed, 0x65, 0xa9, 0x7c, 0x8f, 0xb9, 0x59, 0x30, 0x98}};
+        static constexpr StrongBPackage ff7r{L"strongb-ff7r",
+                                             {0xf7, 0x5c, 0xdb, 0x6c, 0xba, 0xf2, 0xe1, 0xd5, 0x75, 0x61, 0x07,
+                                              0x6b, 0x88, 0x58, 0x2e, 0xb6, 0xd3, 0x3d, 0x05, 0x61, 0x5d, 0x8d,
+                                              0xf2, 0x0c, 0x0f, 0x8b, 0x47, 0x63, 0x07, 0x24, 0x3a, 0xd5}};
+        switch (weights) {
+        case NrWeights::StrongBNba:
+            return &nba;
+        case NrWeights::StrongBFf7r:
+            return &ff7r;
+        default:
+            return nullptr;
+        }
+    }
+
+    void loadModule(const std::filesystem::path& path, NrWeights weights = NrWeights::StockB) {
+        const auto* strongB = strongBPackage(weights);
+        const bool selectedFp8 = weights == NrWeights::TwoPassFp8;
+        wil::unique_handle verifiedModel;
+        if (strongB) {
+            CHECK_MSG(path.is_absolute(), "Selected NR provider path is not absolute");
+            verifiedModel = lockVerifiedNrModel(path, strongB->digest);
+        }
+        if (selectedFp8) {
+            verifiedModel = lockVerifiedNrModel(path, fp8ProviderDigest);
+            prepareFp8();
+        }
         // Declared before candidate: original candidate destruction happens first.
         // A cleanup-failure move into the global owner remains a live lease.
         struct NrCandidateLease {
             HMODULE module{};
             ~NrCandidateLease() noexcept {
-                if (module && dlssnrModule.get() != module)
+                if (module && dlssnrModule.get() != module && !directModelQuarantined.load(std::memory_order_acquire))
                     virtualdesktop_openxr::nr_capture::observeManualModuleOwnerRelease(module);
             }
         } nrCandidateLease;
         const auto nrLoadBegin = virtualdesktop_openxr::nr_capture::hostRequest().valid
                                      ? virtualdesktop_openxr::nr_capture::sourceClock()
                                      : 0;
-        wil::unique_hmodule candidate(LoadLibraryW(path.c_str()));
+        wil::unique_hmodule candidate(
+            strongB || selectedFp8
+                ? LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
+                : LoadLibraryW(path.c_str()));
         if (virtualdesktop_openxr::nr_capture::hostRequest().valid)
             nrCandidateLease.module = candidate.get();
         if (virtualdesktop_openxr::nr_capture::hostRequest().valid)
             virtualdesktop_openxr::nr_capture::observeManualModuleLoad(
                 candidate.get(), nrLoadBegin, virtualdesktop_openxr::nr_capture::sourceClock());
         CHECK_MSG(candidate.get(), "Failed to load DLSS-NR module");
+        if (strongB || selectedFp8) {
+            std::wstring modulePath(32768, L'\0');
+            const auto length =
+                GetModuleFileNameW(candidate.get(), modulePath.data(), static_cast<DWORD>(modulePath.size()));
+            CHECK_MSG(length && length < modulePath.size(), "Cannot identify the loaded NR provider");
+            modulePath.resize(length);
+            const auto expected = path.lexically_normal().make_preferred();
+            const auto actual = std::filesystem::path(modulePath).lexically_normal().make_preferred();
+            CHECK_MSG(CompareStringOrdinal(expected.c_str(), -1, actual.c_str(), -1, TRUE) == CSTR_EQUAL,
+                      "Loader did not select the requested NR provider");
+        }
         const auto init = reinterpret_cast<InitExt>(GetProcAddress(candidate.get(), "NVSDK_NGX_D3D12_Init_Ext"));
         const auto shutdown =
             reinterpret_cast<decltype(Shutdown1)>(GetProcAddress(candidate.get(), "NVSDK_NGX_D3D12_Shutdown1"));
@@ -216,14 +302,14 @@ namespace ngx {
             GetProcAddress(candidate.get(), "NVSDK_NGX_D3D12_EvaluateFeature"));
         CHECK_MSG(init && shutdown && create && release && evaluate, "DLSS-NR module is missing required exports");
         try {
-            installModuleNameImports(candidate.get());
+            installModuleNameImports(candidate.get(), selectedFp8);
         } catch (...) {
             try {
                 restoreModuleNameImports();
             } catch (...) {
                 // A live import must never outlive its target. Keep both modules if rollback itself fails.
-                retainRuntimeOnCleanupFailure();
                 dlssnrModule = std::move(candidate);
+                quarantineDirectModel();
             }
             throw;
         }
@@ -234,6 +320,7 @@ namespace ngx {
         NVSDK_NGX_D3D12_CreateFeature = create;
         NVSDK_NGX_D3D12_ReleaseFeature = release;
         NVSDK_NGX_D3D12_EvaluateFeature = evaluate;
+        loadedWeights = weights;
         if (virtualdesktop_openxr::nr_capture::hostRequest().valid) {
             const uint64_t nrFunctions[5] = {reinterpret_cast<uint64_t>(init),
                                              reinterpret_cast<uint64_t>(shutdown),
@@ -244,12 +331,106 @@ namespace ngx {
         }
     }
 
+    void loadRequestedStrongB() {
+        const auto requested = virtualdesktop_openxr::requestedNrWeights();
+        const auto* package = strongBPackage(requested);
+        if (!package || dlssnrModule || strongBAdmissionFailed)
+            return;
+        try {
+            loadModule(virtualdesktop_openxr::dllHome / L"nr-weights" / package->directory / L"nvngx_dlssnr.dll",
+                       requested);
+        } catch (const std::exception& error) {
+            // A retained partial import must be cleaned up before any other provider can be loaded.
+            if (directModelQuarantined.load(std::memory_order_acquire))
+                throw;
+            strongBAdmissionFailed = true;
+            virtualdesktop_openxr::log::Log("DLSSNR weights %d could not be loaded (%s). Using Stock B.\n",
+                                            static_cast<int>(requested),
+                                            error.what());
+        }
+    }
+
 } // namespace ngx
 
 namespace virtualdesktop_openxr {
 
     using namespace virtualdesktop_openxr::log;
     using namespace virtualdesktop_openxr::utils;
+
+    static void traceNrWeightsProvider(bool beforeSr, int preset) {
+        const auto* strongB = ngx::strongBPackage(ngx::loadedWeights);
+        const auto* digest = strongB ? &strongB->digest : nullptr;
+        if (ngx::loadedWeights == NrWeights::TwoPassFp8)
+            digest = &ngx::fp8ProviderDigest;
+        TraceLoggingWrite(g_traceProvider,
+                          "DLSSNR_WeightsProvider",
+                          TLArg(static_cast<int>(requestedNrWeights()), "Requested"),
+                          TLArg(static_cast<int>(ngx::loadedWeights), "Effective"),
+                          TLArg(beforeSr, "BeforeSR"),
+                          TLArg(preset, "Preset"),
+                          TraceLoggingBinary(digest ? digest->data() : nullptr,
+                                             digest ? static_cast<ULONG>(digest->size()) : 0,
+                                             "ProviderSHA256"));
+    }
+
+    NrWeights requestedNrWeights() {
+        static const auto weights = []() noexcept {
+            try {
+                const auto settings = vdxr_profiles::readCurrent(xr::utf8_to_wide(RegPrefix));
+                return static_cast<NrWeights>(settings.get("DLSSNR_Weights").value_or(0));
+            } catch (...) {
+                return NrWeights::StockB;
+            }
+        }();
+        return weights;
+    }
+
+    bool useCompositorFp8Weights() {
+        static const bool usable = [] {
+            if (requestedNrWeights() != NrWeights::TwoPassFp8)
+                return false;
+            try {
+                ngx::verifyFp8Package();
+                return true;
+            } catch (const std::exception& error) {
+                Log("DLSSNR Two-pass FP8 package rejected (%s). Using Stock B.\n", error.what());
+                return false;
+            }
+        }();
+        return usable;
+    }
+
+    bool nrProviderInitializationRejected() noexcept {
+        return ngx::directModelQuarantined.load(std::memory_order_acquire);
+    }
+
+    bool nrProviderUnavailableForFrame() noexcept {
+        return nrProviderInitializationRejected() || ngx::lateModelRejected.load(std::memory_order_acquire);
+    }
+
+    static void rejectLateModel(const char* stage, uint32_t eye, NVSDK_NGX_Result result) {
+        if (ngx::lateModelRejected.exchange(true, std::memory_order_acq_rel))
+            return;
+        const auto weights = ngx::loadedWeights;
+        TraceLoggingWrite(g_traceProvider,
+                          "DLSSNR_ModelRejected",
+                          TraceLoggingString(stage, "Stage"),
+                          TLArg(eye, "Eye"),
+                          TLArg(static_cast<unsigned>(result), "Result"),
+                          TLArg(static_cast<int>(weights), "Weights"));
+        if (weights == NrWeights::TwoPassFp8)
+            TraceLoggingWrite(
+                g_traceProvider, "DLSSNR_FP8Failure", TraceLoggingString(stage, "Stage"), TLArg(eye, "Eye"));
+        Log("DLSSNR rejected at %s (eye %u, result 0x%08x); using ordinary stereo until restart.\n",
+            stage,
+            eye,
+            static_cast<unsigned>(result));
+    }
+
+    void OpenXrRuntime::rejectNrRecording(const char* stage, uint32_t eye, NVSDK_NGX_Result result) {
+        rejectLateModel(stage, eye, result);
+        throw NrModelRecordingRejected(stage);
+    }
 
     bool nr_before_sr::OpenBeforeSrModel(ID3D12Device* device, BeforeSrModelApi& api) noexcept {
         api = {};
@@ -269,12 +450,13 @@ namespace virtualdesktop_openxr {
                 return false;
 
             std::lock_guard guard(ngx::modelOwnerMutex);
-            if (ngx::lateSessionOwnsModel || ngx::initializedDevice ||
+            if (nrProviderInitializationRejected() || ngx::lateSessionOwnsModel || ngx::initializedDevice ||
                 (ngx::beforeSrDeviceIdentity && ngx::beforeSrDeviceIdentity != identity.Get()))
                 return false;
             if (!ngx::beforeSrDeviceIdentity) {
                 if (!dllHome.is_absolute())
                     return false;
+                ngx::loadRequestedStrongB();
                 if (!ngx::dlssnrModule)
                     ngx::loadModule(dllHome / L"nvngx_dlssnr.dll");
                 if (!ngx::Init_Ext || !ngx::Shutdown1)
@@ -287,8 +469,12 @@ namespace virtualdesktop_openxr {
                                         runtime.put()))
                     return false;
                 if (NVSDK_NGX_FAILED(
-                        ngx::Init_Ext(123456, programData.c_str(), device, NVSDK_NGX_Version_API, nullptr)))
+                        ngx::Init_Ext(123456, programData.c_str(), device, NVSDK_NGX_Version_API, nullptr))) {
+                    ngx::quarantineDirectModel(device);
+                    (void)runtime.release();
+                    Log("DLSSNR direct provider Init failed before DLSS. Continuing without NR for this process.\n");
                     return false;
+                }
                 // Release ownership from RAII without releasing the counted references:
                 // even at process detach, never run driver cleanup under the loader lock.
                 ngx::beforeSrDeviceIdentity = identity.Detach();
@@ -299,6 +485,7 @@ namespace virtualdesktop_openxr {
             candidate.evaluate = ngx::NVSDK_NGX_D3D12_EvaluateFeature;
             candidate.release = ngx::NVSDK_NGX_D3D12_ReleaseFeature;
             api = candidate;
+            traceNrWeightsProvider(true, 2);
             return true;
         } catch (...) {
             return false;
@@ -309,10 +496,13 @@ namespace virtualdesktop_openxr {
                                             const ovrSizei& resolution,
                                             ID3D12GraphicsCommandList* commands) {
         if (!m_dlssnrFeature[eye]) {
+            const bool selectedFp8 = ngx::loadedWeights == NrWeights::TwoPassFp8;
+            if (selectedFp8 && (!ngx::fp8.begin || !ngx::fp8.end))
+                rejectNrRecording("FP8 callbacks unavailable", eye, NVSDK_NGX_Result_FAIL_NotInitialized);
             nr_capture::ObserveSet(m_ngxParameters, NVSDK_NGX_Parameter_DLSSNR_Width, resolution.w);
             nr_capture::ObserveSet(m_ngxParameters, NVSDK_NGX_Parameter_DLSSNR_Height, resolution.h);
-            // Select the lightweight network explicitly; the appearance Style is independent.
-            nr_capture::ObserveSet(m_ngxParameters, NVSDK_NGX_Parameter_DLSSNR_Hint_Render_Preset, 2 /* Preset B */);
+            // The private FP8 schedule uses Original A kernels. The usual appearance Style stays independent.
+            nr_capture::ObserveSet(m_ngxParameters, NVSDK_NGX_Parameter_DLSSNR_Hint_Render_Preset, selectedFp8 ? 1 : 2);
             nr_capture::ObserveSet(m_ngxParameters, NVSDK_NGX_Parameter_CreationNodeMask, 1u);
             nr_capture::ObserveSet(m_ngxParameters, NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
 
@@ -320,65 +510,135 @@ namespace virtualdesktop_openxr {
             auto release = ngx::NVSDK_NGX_D3D12_ReleaseFeature;
             auto evaluate = ngx::NVSDK_NGX_D3D12_EvaluateFeature;
             const auto create = ngx::NVSDK_NGX_D3D12_CreateFeature;
+            NVSDK_NGX_Handle* feature{};
             // Only complete loadModule publication replaces this original SDK
             // pointer. A retained module alone does not identify the active table.
             const auto createKind = create == &::NVSDK_NGX_D3D12_CreateFeature ? NR_CREATE_SDK : NR_CREATE_MANUAL;
-            if (ngx::forceManualLoad || NVSDK_NGX_FAILED(nr_capture::ObserveSdkCall(
-                                            createKind,
-                                            eye,
-                                            reinterpret_cast<uint64_t>(create),
-                                            commands,
-                                            m_ngxParameters,
-                                            &m_dlssnrFeature[eye],
-                                            reinterpret_cast<uint64_t>(evaluate),
-                                            reinterpret_cast<uint64_t>(release),
-                                            [&] {
-                                                return create(commands,
-                                                              NVSDK_NGX_Feature_Reserved18 /* DLSS-NR */,
-                                                              m_ngxParameters,
-                                                              &m_dlssnrFeature[eye]);
-                                            }))) {
+            if (createKind == NR_CREATE_MANUAL || ngx::forceManualLoad ||
+                NVSDK_NGX_FAILED(nr_capture::ObserveSdkCall(
+                    createKind,
+                    eye,
+                    reinterpret_cast<uint64_t>(create),
+                    commands,
+                    m_ngxParameters,
+                    &feature,
+                    reinterpret_cast<uint64_t>(evaluate),
+                    reinterpret_cast<uint64_t>(release),
+                    [&] {
+                        return create(commands, NVSDK_NGX_Feature_Reserved18 /* DLSS-NR */, m_ngxParameters, &feature);
+                    }))) {
                 // User might be using an unsigned nvngx_dlssnr.dll that gets bounced by the NGX SDK. Try loading it
                 // manually.
-                if (!ngx::dlssnrModule) {
-                    const auto nvngx_dlssnrPath = virtualdesktop_openxr::dllHome / L"nvngx_dlssnr.dll";
-                    ngx::loadModule(nvngx_dlssnrPath);
-                }
+                decltype(ngx::NVSDK_NGX_D3D12_CreateFeature) manualCreate{};
+                {
+                    std::lock_guard guard(ngx::modelOwnerMutex);
+                    CHECK_MSG(!nrProviderInitializationRejected(), "DLSS-NR provider initialization is quarantined");
+                    if (!ngx::dlssnrModule) {
+                        try {
+                            ngx::loadModule(virtualdesktop_openxr::dllHome / L"nvngx_dlssnr.dll");
+                        } catch (const std::logic_error& error) {
+                            Log("DLSSNR fallback provider could not be loaded: %s\n", error.what());
+                            rejectNrRecording("load fallback model", eye, NVSDK_NGX_Result_FAIL_NotInitialized);
+                        }
+                    }
 
-                if (ngx::initializedDevice.Get() != m_dlssnrDevice.Get()) {
-                    CHECK_MSG(ngx::Init_Ext && ngx::Shutdown1, "DLSS-NR module load did not complete");
-                    CHECK_NGXCMD(nr_capture::ObserveSdkInit(
-                        reinterpret_cast<uint64_t>(ngx::Init_Ext), m_dlssnrDevice.Get(), [&] {
-                            return ngx::Init_Ext(123456,
-                                                 virtualdesktop_openxr::programData.c_str(),
-                                                 m_dlssnrDevice.Get(),
-                                                 NVSDK_NGX_Version_API,
-                                                 nullptr);
-                        }));
-                    ngx::initializedDevice = m_dlssnrDevice;
-                }
+                    if (ngx::initializedDevice.Get() != m_dlssnrDevice.Get()) {
+                        CHECK_MSG(ngx::Init_Ext && ngx::Shutdown1, "DLSS-NR module load did not complete");
+                        const auto initialized = nr_capture::ObserveSdkInit(
+                            reinterpret_cast<uint64_t>(ngx::Init_Ext), m_dlssnrDevice.Get(), [&] {
+                                return ngx::Init_Ext(123456,
+                                                     virtualdesktop_openxr::programData.c_str(),
+                                                     m_dlssnrDevice.Get(),
+                                                     NVSDK_NGX_Version_API,
+                                                     nullptr);
+                            });
+                        if (NVSDK_NGX_FAILED(initialized)) {
+                            ngx::quarantineDirectModel(m_dlssnrDevice.Get());
+                            rejectNrRecording("initialize fallback model", eye, initialized);
+                        }
+                        ngx::initializedDevice = m_dlssnrDevice;
+                    }
 
-                release = ngx::NVSDK_NGX_D3D12_ReleaseFeature;
-                evaluate = ngx::NVSDK_NGX_D3D12_EvaluateFeature;
-                const auto manualCreate = ngx::NVSDK_NGX_D3D12_CreateFeature;
-                CHECK_NGXCMD(nr_capture::ObserveSdkCall(NR_CREATE_MANUAL,
-                                                        eye,
-                                                        reinterpret_cast<uint64_t>(manualCreate),
-                                                        commands,
-                                                        m_ngxParameters,
-                                                        &m_dlssnrFeature[eye],
-                                                        reinterpret_cast<uint64_t>(evaluate),
-                                                        reinterpret_cast<uint64_t>(release),
-                                                        [&] {
-                                                            return manualCreate(
-                                                                commands,
-                                                                NVSDK_NGX_Feature_Reserved18 /* DLSS-NR */,
-                                                                m_ngxParameters,
-                                                                &m_dlssnrFeature[eye]);
-                                                        }));
+                    release = ngx::NVSDK_NGX_D3D12_ReleaseFeature;
+                    evaluate = ngx::NVSDK_NGX_D3D12_EvaluateFeature;
+                    manualCreate = ngx::NVSDK_NGX_D3D12_CreateFeature;
+                }
+                // Only success transfers a live handle. Discard any failed SDK out parameter.
+                feature = nullptr;
+                const auto result = nr_capture::ObserveSdkCall(
+                    NR_CREATE_MANUAL,
+                    eye,
+                    reinterpret_cast<uint64_t>(manualCreate),
+                    commands,
+                    m_ngxParameters,
+                    &feature,
+                    reinterpret_cast<uint64_t>(evaluate),
+                    reinterpret_cast<uint64_t>(release),
+                    [&] { return manualCreate(commands, NVSDK_NGX_Feature_Reserved18, m_ngxParameters, &feature); });
+                if (NVSDK_NGX_FAILED(result))
+                    rejectNrRecording("create model", eye, result);
             }
+            if (!feature)
+                rejectNrRecording("create model gave no handle", eye, NVSDK_NGX_Result_Fail);
+            m_dlssnrFeature[eye] = feature;
             m_dlssnrFeatureRelease[eye] = release;
             m_dlssnrFeatureEvaluate[eye] = evaluate;
+        }
+    }
+
+    void OpenXrRuntime::evaluateDlssnrFeature(uint32_t eye, ID3D12GraphicsCommandList* commands) {
+        const char* stage = "evaluate model";
+        const auto evaluate = m_dlssnrFeatureEvaluate[eye];
+        const auto result = nr_capture::ObserveSdkCall(
+            NR_EVALUATE,
+            eye,
+            reinterpret_cast<uint64_t>(evaluate),
+            commands,
+            m_ngxParameters,
+            &m_dlssnrFeature[eye],
+            reinterpret_cast<uint64_t>(evaluate),
+            reinterpret_cast<uint64_t>(m_dlssnrFeatureRelease[eye]),
+            [&] {
+                if (ngx::loadedWeights != NrWeights::TwoPassFp8)
+                    return evaluate(commands, m_dlssnrFeature[eye], m_ngxParameters, nullptr);
+                if (!ngx::fp8.begin(commands)) {
+                    stage = "arm FP8 evaluation";
+                    return NVSDK_NGX_Result_Fail;
+                }
+                auto disarm = wil::scope_exit([&] { ngx::fp8.end(commands); });
+                const auto evaluated = evaluate(commands, m_dlssnrFeature[eye], m_ngxParameters, nullptr);
+                const bool complete = ngx::fp8.end(commands);
+                disarm.release();
+                if (!complete && NVSDK_NGX_SUCCEED(evaluated)) {
+                    stage = "verify FP8 weights";
+                    return NVSDK_NGX_Result_Fail;
+                }
+                return evaluated;
+            });
+        if (NVSDK_NGX_FAILED(result))
+            rejectNrRecording(stage, eye, result);
+    }
+
+    void OpenXrRuntime::observeFp8NrPair(const ovrSizei& left, const ovrSizei& right, uint64_t fence) const {
+        if (ngx::loadedWeights != NrWeights::TwoPassFp8 || ngx::lateModelRejected.load(std::memory_order_acquire) ||
+            !fence || fence == UINT64_MAX)
+            return;
+        const auto count = ++ngx::fp8.submittedPairs;
+        if (count == 1)
+            Log("DLSSNR FP8 set 5: both eyes recorded with verified weights and submitted.\n");
+        if (count == 1 || count % 30 == 0) {
+            TraceLoggingWrite(g_traceProvider,
+                              "DLSSNR_FP8Pair",
+                              TraceLoggingString("fp8_set5", "Model"),
+                              TLArg(5u, "Set"),
+                              TLArg(2u, "EyeCount"),
+                              TLArg(left.w, "Width0"),
+                              TLArg(left.h, "Height0"),
+                              TLArg(right.w, "Width1"),
+                              TLArg(right.h, "Height1"),
+                              TLArg(m_frameBegun, "Frame"),
+                              TLArg(fence, "Fence"),
+                              TLArg(count, "PairCount"));
         }
     }
 
@@ -878,20 +1138,7 @@ namespace virtualdesktop_openxr {
                 }
 
                 // Go!
-                CHECK_NGXCMD(nr_capture::ObserveSdkCall(NR_EVALUATE,
-                                                        eye,
-                                                        reinterpret_cast<uint64_t>(m_dlssnrFeatureEvaluate[eye]),
-                                                        cmdList.Commands.Get(),
-                                                        m_ngxParameters,
-                                                        &m_dlssnrFeature[eye],
-                                                        reinterpret_cast<uint64_t>(m_dlssnrFeatureEvaluate[eye]),
-                                                        reinterpret_cast<uint64_t>(m_dlssnrFeatureRelease[eye]),
-                                                        [&] {
-                                                            return m_dlssnrFeatureEvaluate[eye](cmdList.Commands.Get(),
-                                                                                                m_dlssnrFeature[eye],
-                                                                                                m_ngxParameters,
-                                                                                                nullptr);
-                                                        }));
+                evaluateDlssnrFeature(eye, cmdList.Commands.Get());
             }
 
             if (nrFrame < 2) {
@@ -973,6 +1220,7 @@ namespace virtualdesktop_openxr {
                                           nrWarmInventory && completeSubmission);
             }
             CHECK_HRESULT(nrOutputWaitResult, "m_ovrSubmissionContext->Wait(m_dlssnrOutFence.Get(), fenceValue)");
+            observeFp8NrPair(foveatedResolution, foveatedResolution, fenceValue);
         } catch (...) {
             if (nrFrame < 2 && nrReturnGuard && nrSubmitBegin)
                 nrEngine.finishNrSubmission(nrFrame, nrWarmSubmission, 0, *nrReturnGuard);
@@ -1219,14 +1467,40 @@ namespace virtualdesktop_openxr {
         }
     }
 
-    void OpenXrRuntime::initializeDlssnrResources() {
-        if (m_dlssnrResourcesInitialized) {
-            return;
-        }
+    bool OpenXrRuntime::initializeDlssnrResources() {
+        if (nrProviderUnavailableForFrame())
+            return false;
+        if (m_dlssnrResourcesInitialized)
+            return true;
         {
             std::lock_guard guard(ngx::modelOwnerMutex);
+            if (nrProviderUnavailableForFrame())
+                return false;
             CHECK_MSG(!ngx::beforeSrDeviceIdentity, "Direct NR is bound to the application's before-SR device");
             ngx::lateSessionOwnsModel = true;
+            // The late loader validates the complete package before model LoadLibrary.
+            // Only native placement needs an earlier byte-only preflight.
+            if (requestedNrWeights() == NrWeights::TwoPassFp8 && !ngx::fp8AdmissionFailed) {
+                if (!ngx::dlssnrModule) {
+                    try {
+                        // Install the provider-local import before SDK Init can cache NVIDIA entry points.
+                        ngx::loadModule(virtualdesktop_openxr::dllHome / L"nvngx_dlssnr.dll", NrWeights::TwoPassFp8);
+                    } catch (const std::exception& error) {
+                        if (nrProviderInitializationRejected())
+                            return false;
+                        ngx::fp8AdmissionFailed = true;
+                        Log("DLSSNR Two-pass FP8 provider rejected (%s). Using Stock B.\n", error.what());
+                    }
+                }
+            } else {
+                try {
+                    ngx::loadRequestedStrongB();
+                } catch (...) {
+                    if (nrProviderInitializationRejected())
+                        return false;
+                    throw;
+                }
+            }
         }
         ComPtr<ID3D12Device> device;
         std::unique_ptr<D3D12Utils::CommandContext> context;
@@ -1238,88 +1512,103 @@ namespace virtualdesktop_openxr {
                 NVSDK_NGX_D3D12_DestroyParameters(parameters);
             }
         });
-        // DLSS-NR requires a D3D12 context. Create one on the matching adapter.
-        ComPtr<IDXGIDevice> dxgiDevice;
-        CHECK_HRCMD(m_ovrSubmissionDevice->QueryInterface(IID_PPV_ARGS(dxgiDevice.ReleaseAndGetAddressOf())));
+        const auto checkDeviceHealth = [&] {
+            CHECK_HRCMD(m_ovrSubmissionDevice->GetDeviceRemovedReason());
+            if (device)
+                CHECK_HRCMD(device->GetDeviceRemovedReason());
+        };
+        try {
+            // DLSS-NR requires a D3D12 context. Create one on the matching adapter.
+            ComPtr<IDXGIDevice> dxgiDevice;
+            CHECK_HRCMD(m_ovrSubmissionDevice->QueryInterface(IID_PPV_ARGS(dxgiDevice.ReleaseAndGetAddressOf())));
 
-        ComPtr<IDXGIAdapter> dxgiAdapter;
-        CHECK_HRCMD(dxgiDevice->GetAdapter(dxgiAdapter.ReleaseAndGetAddressOf()));
-        if (m_dlssnrDevice) {
-            // Retry capability/module setup on the same successfully initialized
-            // SDK device; never repeatedly initialize a different device graph.
-            device = m_dlssnrDevice;
-        } else {
-            CHECK_HRCMD(D3D12CreateDevice(
-                dxgiAdapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.ReleaseAndGetAddressOf())));
-        }
+            ComPtr<IDXGIAdapter> dxgiAdapter;
+            CHECK_HRCMD(dxgiDevice->GetAdapter(dxgiAdapter.ReleaseAndGetAddressOf()));
+            if (m_dlssnrDevice) {
+                // Retry capability/module setup on the same successfully initialized
+                // SDK device; never repeatedly initialize a different device graph.
+                device = m_dlssnrDevice;
+            } else {
+                CHECK_HRCMD(D3D12CreateDevice(
+                    dxgiAdapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.ReleaseAndGetAddressOf())));
+            }
 
-        context = std::make_unique<D3D12Utils::CommandContext>(device.Get());
+            context = std::make_unique<D3D12Utils::CommandContext>(device.Get());
 
-        // We'll use a fence to serialize pre-compositor output to DLSS-NR input.
-        {
-            wil::unique_handle fenceHandle;
-            const auto nrInputExportBegin = nr_capture::sourceClock();
-            const auto nrInputExportResult =
-                m_ovrSubmissionCompletionFence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, fenceHandle.put());
-            nr_capture::sourceNrInputFenceExportObserved(context.get(),
-                                                         context->GetObservedLifetimeEpoch(),
-                                                         m_ovrSubmissionDevice.Get(),
-                                                         m_ovrSubmissionCompletionFence.Get(),
-                                                         fenceHandle.get(),
-                                                         nrInputExportResult,
-                                                         nrInputExportBegin,
-                                                         nr_capture::sourceClock());
-            CHECK_HRESULT(
-                nrInputExportResult,
-                "m_ovrSubmissionCompletionFence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, fenceHandle.put())");
-            const auto nrInputImportBegin = nr_capture::sourceClock();
-            const auto nrInputImportResult =
-                device->OpenSharedHandle(fenceHandle.get(), IID_PPV_ARGS(inFence.ReleaseAndGetAddressOf()));
-            nr_capture::sourceNrInputFenceImportObserved(context.get(),
-                                                         context->GetObservedLifetimeEpoch(),
-                                                         device.Get(),
-                                                         inFence.Get(),
-                                                         fenceHandle.get(),
-                                                         nrInputImportResult,
-                                                         nrInputImportBegin,
-                                                         nr_capture::sourceClock());
-            CHECK_HRESULT(
-                nrInputImportResult,
-                "device->OpenSharedHandle(fenceHandle.get(), IID_PPV_ARGS(inFence.ReleaseAndGetAddressOf()))");
-        }
+            // We'll use a fence to serialize pre-compositor output to DLSS-NR input.
+            {
+                wil::unique_handle fenceHandle;
+                const auto nrInputExportBegin = nr_capture::sourceClock();
+                const auto nrInputExportResult = m_ovrSubmissionCompletionFence->CreateSharedHandle(
+                    nullptr, GENERIC_ALL, nullptr, fenceHandle.put());
+                nr_capture::sourceNrInputFenceExportObserved(context.get(),
+                                                             context->GetObservedLifetimeEpoch(),
+                                                             m_ovrSubmissionDevice.Get(),
+                                                             m_ovrSubmissionCompletionFence.Get(),
+                                                             fenceHandle.get(),
+                                                             nrInputExportResult,
+                                                             nrInputExportBegin,
+                                                             nr_capture::sourceClock());
+                CHECK_HRESULT(nrInputExportResult,
+                              "m_ovrSubmissionCompletionFence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, "
+                              "fenceHandle.put())");
+                const auto nrInputImportBegin = nr_capture::sourceClock();
+                const auto nrInputImportResult =
+                    device->OpenSharedHandle(fenceHandle.get(), IID_PPV_ARGS(inFence.ReleaseAndGetAddressOf()));
+                nr_capture::sourceNrInputFenceImportObserved(context.get(),
+                                                             context->GetObservedLifetimeEpoch(),
+                                                             device.Get(),
+                                                             inFence.Get(),
+                                                             fenceHandle.get(),
+                                                             nrInputImportResult,
+                                                             nrInputImportBegin,
+                                                             nr_capture::sourceClock());
+                CHECK_HRESULT(
+                    nrInputImportResult,
+                    "device->OpenSharedHandle(fenceHandle.get(), IID_PPV_ARGS(inFence.ReleaseAndGetAddressOf()))");
+            }
 
-        // We'll use a fence to serialize DLSS-NR output to OVR input.
-        {
-            wil::unique_handle handle;
-            auto* nrCompletionFence = context->GetCompletionFence();
-            const auto nrFenceExportBegin = nr_capture::sourceClock();
-            const auto nrFenceExportResult =
-                device->CreateSharedHandle(nrCompletionFence, nullptr, GENERIC_ALL, nullptr, handle.put());
-            nr_capture::sourceNrFenceExportObserved(context.get(),
-                                                    context->GetObservedLifetimeEpoch(),
-                                                    device.Get(),
-                                                    nrCompletionFence,
-                                                    handle.get(),
-                                                    nrFenceExportResult,
-                                                    nrFenceExportBegin,
-                                                    nr_capture::sourceClock());
-            CHECK_HRESULT(nrFenceExportResult,
-                          "device->CreateSharedHandle(context->GetCompletionFence(), nullptr, GENERIC_ALL, nullptr, "
-                          "handle.put())");
-            const auto nrFenceImportBegin = nr_capture::sourceClock();
-            const auto nrFenceImportResult =
-                m_ovrSubmissionDevice->OpenSharedFence(handle.get(), IID_PPV_ARGS(outFence.ReleaseAndGetAddressOf()));
-            nr_capture::sourceNrFenceImportObserved(context.get(),
-                                                    context->GetObservedLifetimeEpoch(),
-                                                    m_ovrSubmissionDevice.Get(),
-                                                    outFence.Get(),
-                                                    handle.get(),
-                                                    nrFenceImportResult,
-                                                    nrFenceImportBegin,
-                                                    nr_capture::sourceClock());
-            CHECK_HRESULT(nrFenceImportResult,
-                          "m_ovrSubmissionDevice->OpenSharedFence(handle.get(), "
-                          "IID_PPV_ARGS(outFence.ReleaseAndGetAddressOf()))");
+            // We'll use a fence to serialize DLSS-NR output to OVR input.
+            {
+                wil::unique_handle handle;
+                auto* nrCompletionFence = context->GetCompletionFence();
+                const auto nrFenceExportBegin = nr_capture::sourceClock();
+                const auto nrFenceExportResult =
+                    device->CreateSharedHandle(nrCompletionFence, nullptr, GENERIC_ALL, nullptr, handle.put());
+                nr_capture::sourceNrFenceExportObserved(context.get(),
+                                                        context->GetObservedLifetimeEpoch(),
+                                                        device.Get(),
+                                                        nrCompletionFence,
+                                                        handle.get(),
+                                                        nrFenceExportResult,
+                                                        nrFenceExportBegin,
+                                                        nr_capture::sourceClock());
+                CHECK_HRESULT(
+                    nrFenceExportResult,
+                    "device->CreateSharedHandle(context->GetCompletionFence(), nullptr, GENERIC_ALL, nullptr, "
+                    "handle.put())");
+                const auto nrFenceImportBegin = nr_capture::sourceClock();
+                const auto nrFenceImportResult = m_ovrSubmissionDevice->OpenSharedFence(
+                    handle.get(), IID_PPV_ARGS(outFence.ReleaseAndGetAddressOf()));
+                nr_capture::sourceNrFenceImportObserved(context.get(),
+                                                        context->GetObservedLifetimeEpoch(),
+                                                        m_ovrSubmissionDevice.Get(),
+                                                        outFence.Get(),
+                                                        handle.get(),
+                                                        nrFenceImportResult,
+                                                        nrFenceImportBegin,
+                                                        nr_capture::sourceClock());
+                CHECK_HRESULT(nrFenceImportResult,
+                              "m_ovrSubmissionDevice->OpenSharedFence(handle.get(), "
+                              "IID_PPV_ARGS(outFence.ReleaseAndGetAddressOf()))");
+            }
+        } catch (const std::exception& error) {
+            // These are optional allocations. No NR source or command list
+            // has been recorded, and the ordinary renderer is still usable.
+            checkDeviceHealth();
+            Log("DLSSNR graphics setup failed: %s\n", error.what());
+            rejectLateModel("prepare NR graphics", 2, NVSDK_NGX_Result_Fail);
+            return false;
         }
 
         NVSDK_NGX_FeatureCommonInfo commonInfo{};
@@ -1332,22 +1621,46 @@ namespace virtualdesktop_openxr {
         commonInfo.PathListInfo.Path = paths;
         commonInfo.PathListInfo.Length = std::size(paths);
         if (!m_dlssnrDevice) {
-            CHECK_NGXCMD(
-                NVSDK_NGX_D3D12_Init(123456, virtualdesktop_openxr::programData.c_str(), device.Get(), &commonInfo));
+            const auto initialized =
+                NVSDK_NGX_D3D12_Init(123456, virtualdesktop_openxr::programData.c_str(), device.Get(), &commonInfo);
+            if (NVSDK_NGX_FAILED(initialized)) {
+                std::lock_guard guard(ngx::modelOwnerMutex);
+                ngx::quarantineDirectModel(device.Get());
+                checkDeviceHealth();
+                rejectLateModel("initialize NGX SDK", 2, initialized);
+                return false;
+            }
         }
 
-        // Capability acquisition can fail after SDK initialization. Retain its
-        // device across that failure; readiness still requires the complete
-        // graph below. Global NGX shutdown could disturb the host game's DLSS.
+        // Keep the successful SDK device across a capability failure. Global
+        // NGX shutdown could disturb the host game's DLSS.
         m_dlssnrDevice = device;
-
-        CHECK_NGXCMD(NVSDK_NGX_D3D12_GetCapabilityParameters(&parameters));
+        NVSDK_NGX_Parameter* candidateParameters{};
+        const auto capabilities = NVSDK_NGX_D3D12_GetCapabilityParameters(&candidateParameters);
+        if (NVSDK_NGX_FAILED(capabilities) || !candidateParameters) {
+            checkDeviceHealth();
+            rejectLateModel(
+                "get NGX capabilities", 2, NVSDK_NGX_FAILED(capabilities) ? capabilities : NVSDK_NGX_Result_Fail);
+            return false;
+        }
+        parameters = candidateParameters;
         if (ngx::dlssnrModule) {
             CHECK_MSG(ngx::Init_Ext && ngx::Shutdown1, "DLSS-NR module load did not complete");
-            CHECK_NGXCMD(nr_capture::ObserveSdkInit(reinterpret_cast<uint64_t>(ngx::Init_Ext), device.Get(), [&] {
-                return ngx::Init_Ext(
-                    123456, virtualdesktop_openxr::programData.c_str(), device.Get(), NVSDK_NGX_Version_API, nullptr);
-            }));
+            const auto initialized =
+                nr_capture::ObserveSdkInit(reinterpret_cast<uint64_t>(ngx::Init_Ext), device.Get(), [&] {
+                    return ngx::Init_Ext(123456,
+                                         virtualdesktop_openxr::programData.c_str(),
+                                         device.Get(),
+                                         NVSDK_NGX_Version_API,
+                                         nullptr);
+                });
+            if (NVSDK_NGX_FAILED(initialized)) {
+                std::lock_guard guard(ngx::modelOwnerMutex);
+                ngx::quarantineDirectModel(device.Get());
+                checkDeviceHealth();
+                rejectLateModel("initialize direct model", 2, initialized);
+                return false;
+            }
             ngx::initializedDevice = device;
         }
         // Publish the complete context/fences/parameters before allowing NR.
@@ -1359,6 +1672,14 @@ namespace virtualdesktop_openxr {
         nr_capture::sdkTableCreated(m_ngxParameters);
         parameters = nullptr;
         m_dlssnrResourcesInitialized = true;
+        if (ngx::loadedWeights == NrWeights::TwoPassFp8)
+            TraceLoggingWrite(g_traceProvider,
+                              "DLSSNR_FP8Provider",
+                              TraceLoggingString("fp8_set5", "Model"),
+                              TraceLoggingString("CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED",
+                                                 "ProviderSHA256"));
+        traceNrWeightsProvider(false, ngx::loadedWeights == NrWeights::TwoPassFp8 ? 1 : 2);
+        return true;
     }
 
     void OpenXrRuntime::cleanupDlssnrResources() {
@@ -1396,7 +1717,7 @@ namespace virtualdesktop_openxr {
 
     void OpenXrRuntime::unloadDlssnrModule() {
         std::lock_guard guard(ngx::modelOwnerMutex);
-        if (ngx::beforeSrDeviceIdentity)
+        if (ngx::beforeSrDeviceIdentity || nrProviderInitializationRejected())
             return;
         // Device cleanup must finish before FreeLibrary, which invokes DLL destructors under the loader lock.
         CHECK_MSG(!ngx::initializedDevice, "DLSS-NR device must be shut down before module unload");
@@ -1408,6 +1729,7 @@ namespace virtualdesktop_openxr {
         ngx::Shutdown1 = nullptr;
         const auto nrReleasedModule = ngx::dlssnrModule.get();
         ngx::dlssnrModule.reset();
+        ngx::loadedWeights = NrWeights::StockB;
         nr_capture::observeManualModuleOwnerRelease(nrReleasedModule);
     }
 

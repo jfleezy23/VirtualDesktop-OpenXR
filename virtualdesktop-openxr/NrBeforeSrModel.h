@@ -10,6 +10,12 @@ namespace virtualdesktop_openxr::nr_before_sr {
         decltype(&::NVSDK_NGX_D3D12_ReleaseFeature) release{};
         decltype(&::NVSDK_NGX_D3D12_GetCapabilityParameters) getParameters{};
         decltype(&::NVSDK_NGX_D3D12_DestroyParameters) destroyParameters{};
+
+        NVSDK_NGX_Handle* createNrFeature(ID3D12GraphicsCommandList* list, NVSDK_NGX_Parameter* parameters) const {
+            NVSDK_NGX_Handle* created{};
+            const auto result = create(list, NVSDK_NGX_Feature_Reserved18, parameters, &created);
+            return NVSDK_NGX_SUCCEED(result) ? created : nullptr;
+        }
     };
 
     // The caller has qualified the native game's image/SDK and exact D3D12 device.
@@ -32,8 +38,12 @@ namespace virtualdesktop_openxr::nr_before_sr {
         bool acquire(const BeforeSrModelApi& api) {
             if (m_table || !api.getParameters || !api.destroyParameters)
                 return false;
+            NVSDK_NGX_Parameter* created{};
+            if (NVSDK_NGX_FAILED(api.getParameters(&created)) || !created)
+                return false;
+            m_table = created;
             m_destroy = api.destroyParameters;
-            return NVSDK_NGX_SUCCEED(api.getParameters(&m_table)) && m_table;
+            return true;
         }
         NVSDK_NGX_Parameter* get() const noexcept {
             return m_table;

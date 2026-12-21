@@ -221,6 +221,11 @@ typedef HRESULT(WINAPI* VDXRFG_GetApiV4Fn)(VDXRFG_ApiV4*) VDXRFG_NOEXCEPT;
  * No flag uses Medium. Fast and Slow are mutually exclusive and NVIDIA-only. */
 #define VDXRFG_CREATE_NVIDIA_FLOW_FAST 64u
 #define VDXRFG_CREATE_NVIDIA_FLOW_SLOW 128u
+/* Optional V4/V5 context. Create.multiplier defines bank capacity. Each
+ * Submit contains active targets in presentation order up to its real B
+ * (display_time_ns). Unused targets and fractions are zero. A fresh history
+ * accepts a single B prime. A pair accepts 2..capacity targets. */
+#define VDXRFG_CREATE_VARIABLE_CADENCE 256u
 /* Reset reasons 0/1 retain their existing history-reset behavior and preserve
  * opacity. V5 with DEPTH_OPACITY_RESET additionally accepts exactly one of
  * these mode bits, optionally combined with reason 1. Unknown or conflicting
@@ -294,6 +299,22 @@ typedef struct VDXRFG_ApiV6 {
 } VDXRFG_ApiV6;
 
 typedef HRESULT(WINAPI* VDXRFG_GetApiV6Fn)(VDXRFG_ApiV6*) VDXRFG_NOEXCEPT;
+
+/* Optional observation export for an accepted NVIDIA pair. These are the
+ * existing GPU dependencies that feed both optical-flow eyes and complete
+ * the last eye. The fence pointers are borrowed while the ticket is live.
+ * No availability is implied for an older module, a prime, or shader flow.
+ * The getter does not sample either fence or submit work. */
+typedef struct VDXRFG_DeadlineFencesV1 {
+    uint32_t struct_size, api_version;
+    uint64_t token, generation, previous_serial, current_serial;
+    void* pack_ready_fence;
+    uint64_t pack_ready_value;
+    void* flow_ready_fence;
+    uint64_t flow_ready_value;
+} VDXRFG_DeadlineFencesV1;
+
+typedef HRESULT(WINAPI* VDXRFG_GetDeadlineFencesV1Fn)(void*, uint64_t, VDXRFG_DeadlineFencesV1*) VDXRFG_NOEXCEPT;
 
 #ifdef __cplusplus
 }

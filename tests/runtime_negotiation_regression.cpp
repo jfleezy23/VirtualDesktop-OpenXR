@@ -1,5 +1,5 @@
-// Actual-DLL negotiation matrix. Redirect reads are suppressed process-locally;
-// no registry writes, runtime singleton, graphics device or headset is required.
+// Actual-DLL negotiation and optional dispatch checks. Redirect reads are suppressed
+// process-locally. Neither mode writes the registry or creates a graphics device or session.
 #define WIN32_LEAN_AND_MEAN
 #define XR_NO_PROTOTYPES
 #include <windows.h>
@@ -10,6 +10,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -50,6 +51,68 @@ namespace {
     XrResult XRAPI_PTR sentinel(XrInstance, const char*, PFN_xrVoidFunction*) {
         return XR_ERROR_RUNTIME_FAILURE;
     }
+    unsigned checkDispatch(PFN_xrGetInstanceProcAddr lookup) {
+        unsigned failures = 0;
+        const auto check = [&](XrInstance instance, const char* name, XrResult expected) {
+            auto function = reinterpret_cast<PFN_xrVoidFunction>(sentinel);
+            const auto result = lookup(instance, name, &function);
+            const bool validFunction = function && function != reinterpret_cast<PFN_xrVoidFunction>(sentinel);
+            const bool correct = result == expected && (expected == XR_SUCCESS ? validFunction : !function);
+            std::cout << (correct ? "PASS: " : "FAIL: ") << (instance ? "instance " : "null instance ") << name
+                      << " result=" << result << " hasFunction=" << (function != nullptr) << '\n';
+            failures += !correct;
+            return function;
+        };
+
+        const auto enumerateExtensions = reinterpret_cast<PFN_xrEnumerateInstanceExtensionProperties>(
+            check(XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties", XR_SUCCESS));
+        const auto create =
+            reinterpret_cast<PFN_xrCreateInstance>(check(XR_NULL_HANDLE, "xrCreateInstance", XR_SUCCESS));
+        uint32_t extensionCount{};
+        require(enumerateExtensions && enumerateExtensions(nullptr, 0, &extensionCount, nullptr) == XR_SUCCESS &&
+                    extensionCount > 0 && create,
+                "Negotiated global pointers must be callable before creating an instance");
+
+        // API layer enumeration belongs to the loader. This Windows runtime has no loader-init hook.
+        check(XR_NULL_HANDLE, "xrEnumerateApiLayerProperties", XR_ERROR_FUNCTION_UNSUPPORTED);
+        check(XR_NULL_HANDLE, "xrInitializeLoaderKHR", XR_ERROR_FUNCTION_UNSUPPORTED);
+        for (const char* name : {"xrDestroyInstance",
+                                 "xrGetSystem",
+                                 "xrGetInstanceProcAddr",
+                                 "xrLocateSpaces",
+                                 "xrCreateHandTrackerEXT",
+                                 "xrUnrecognizedCommand"}) {
+            check(XR_NULL_HANDLE, name, XR_ERROR_HANDLE_INVALID);
+        }
+
+        for (const auto apiVersion : {XR_MAKE_VERSION(1, 0, 0), XR_MAKE_VERSION(1, 1, 0)}) {
+            XrInstanceCreateInfo createInfo{};
+            createInfo.type = XR_TYPE_INSTANCE_CREATE_INFO;
+            strcpy_s(createInfo.applicationInfo.applicationName, "VDXR dispatch regression");
+            createInfo.applicationInfo.apiVersion = apiVersion;
+            XrInstance instance{XR_NULL_HANDLE};
+            require(create(&createInfo, &instance) == XR_SUCCESS && instance,
+                    "Could not create the CPU-only XR instance");
+            check(instance, "xrGetInstanceProcAddr", XR_SUCCESS);
+            check(instance, "xrGetSystem", XR_SUCCESS);
+            check(instance,
+                  "xrLocateSpaces",
+                  XR_VERSION_MINOR(apiVersion) == 0 ? XR_ERROR_FUNCTION_UNSUPPORTED : XR_SUCCESS);
+            check(instance, "xrLocateSpacesKHR", XR_ERROR_FUNCTION_UNSUPPORTED);
+            check(instance, "xrUnrecognizedCommand", XR_ERROR_FUNCTION_UNSUPPORTED);
+            const auto destroy =
+                reinterpret_cast<PFN_xrDestroyInstance>(check(instance, "xrDestroyInstance", XR_SUCCESS));
+            require(destroy && destroy(instance) == XR_SUCCESS, "Could not destroy the CPU-only XR instance");
+        }
+        if (!failures) {
+            auto function = reinterpret_cast<PFN_xrVoidFunction>(sentinel);
+            require(lookup(XR_NULL_HANDLE, nullptr, &function) == XR_ERROR_VALIDATION_FAILURE && !function,
+                    "Null name must fail and clear a previously populated output");
+            require(lookup(XR_NULL_HANDLE, "xrCreateInstance", nullptr) == XR_ERROR_VALIDATION_FAILURE,
+                    "Null output must fail validation");
+        }
+        return failures;
+    }
     struct Case {
         const char* label;
         bool success;
@@ -62,7 +125,8 @@ int wmain(int argc, wchar_t** argv) {
     std::cout << std::unitbuf;
     HMODULE runtime{};
     try {
-        require(argc == 2, "Usage: runtime_negotiation_regression <actual-runtime.dll>");
+        const bool dispatch = argc == 3 && std::wstring_view(argv[2]) == L"dispatch";
+        require(argc == 2 || dispatch, "Usage: runtime_negotiation_regression <actual-runtime.dll> [dispatch]");
         runtime = LoadLibraryW(argv[1]);
         require(runtime != nullptr, "Cannot load actual runtime");
         const auto negotiate = reinterpret_cast<PFN_xrNegotiateLoaderRuntimeInterface>(
@@ -183,6 +247,11 @@ int wmain(int argc, wchar_t** argv) {
                                      request.getInstanceProcAddr == sentinel;
                 std::cout << (correct ? "PASS: " : "FAIL: ") << "null structure combination " << pointers << '\n';
                 failures += !correct;
+            }
+            if (dispatch) {
+                require(negotiate(&loader, &request) == XR_SUCCESS && request.getInstanceProcAddr,
+                        "Cannot negotiate dispatch lookup");
+                failures += checkDispatch(request.getInstanceProcAddr);
             }
         }
         require(FreeLibrary(runtime) != FALSE, "Runtime unload failed");

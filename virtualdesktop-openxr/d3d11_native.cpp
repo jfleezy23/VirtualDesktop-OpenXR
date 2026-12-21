@@ -680,18 +680,27 @@ namespace virtualdesktop_openxr {
     void OpenXrRuntime::resolveSwapchainImage(Swapchain& xrSwapchain,
                                               uint32_t slice,
                                               SwapchainImageList& resolved,
-                                              bool skipCommit) {
-        ensureAppSwapchainImages(xrSwapchain);
-        ensureSwapchainSliceResources(xrSwapchain, slice);
-
+                                              bool skipCommit,
+                                              bool forcePrivateSource) {
         const auto tuple = std::make_pair(&xrSwapchain, slice);
         const auto resolvedPosition = std::lower_bound(resolved.begin(), resolved.end(), tuple);
         const bool alreadyResolved = resolvedPosition != resolved.end() && *resolvedPosition == tuple;
+        bool reuseResolvedImage = alreadyResolved;
+        if (!alreadyResolved) {
+            ensureAppSwapchainImages(xrSwapchain);
+            ensureSwapchainSliceResources(xrSwapchain, slice, forcePrivateSource);
+        } else if (forcePrivateSource &&
+                   xrSwapchain.resolvedSlices[slice].ovrSwapchain == xrSwapchain.appSwapchain.ovrSwapchain) {
+            // The failure path can promote a deferred application alias. Copy
+            // the current released image without changing its resolved key.
+            ensureSwapchainSliceResources(xrSwapchain, slice, true);
+            reuseResolvedImage = false;
+        }
         auto& pending = m_precompositor.pendingSwapchainCommits;
         const auto pendingPosition = std::lower_bound(pending.begin(), pending.end(), tuple);
         const bool needsCommit = pendingPosition != pending.end() && *pendingPosition == tuple;
         const bool needCopy = xrSwapchain.resolvedSlices[slice].ovrSwapchain != xrSwapchain.appSwapchain.ovrSwapchain;
-        if (alreadyResolved) {
+        if (reuseResolvedImage) {
             if (skipCommit || !needsCommit) {
                 return;
             }
@@ -750,6 +759,13 @@ namespace virtualdesktop_openxr {
         }
 
         if (needCopy) {
+            // Application predication can suppress copies and resolves as well as shader work.
+            // Switch to the runtime context state until xrEndFrame restores the application state.
+            if (m_d3d11Device == m_ovrSubmissionDevice && !m_d3d11ContextState) {
+                m_ovrSubmissionContext->SwapDeviceContextState(m_ovrSubmissionContextState.Get(),
+                                                               m_d3d11ContextState.ReleaseAndGetAddressOf());
+            }
+
             xrSwapchain.resolvedSlices[slice].hasCopyForPreprocessing = true;
             xrSwapchain.resolvedSlices[slice].alphaCorrections.clear();
             const bool isDepthBuffer =
@@ -803,13 +819,6 @@ namespace virtualdesktop_openxr {
                         D3D11CalcSubresource(0, slice, xrSwapchain.xrDesc.mipCount),
                         xrSwapchain.dxgiFormatForSubmission);
                 } else {
-                    // We are about to do something destructive to the application context. Save the context. It will be
-                    // restored at the end of xrEndFrame().
-                    if (m_d3d11Device == m_ovrSubmissionDevice && !m_d3d11ContextState) {
-                        m_ovrSubmissionContext->SwapDeviceContextState(m_ovrSubmissionContextState.Get(),
-                                                                       m_d3d11ContextState.ReleaseAndGetAddressOf());
-                    }
-
                     if ((int)xrSwapchain.appSwapchain.srvs.size() <= lastReleasedIndex) {
                         xrSwapchain.appSwapchain.srvs.resize(lastReleasedIndex + 1);
                     }
@@ -916,7 +925,9 @@ namespace virtualdesktop_openxr {
 
     // Ensure necessary resources for submission: lazily create a second swapchain for this slice of the array or
     // when resolving MSAA.
-    void OpenXrRuntime::ensureSwapchainSliceResources(Swapchain& xrSwapchain, uint32_t slice) const {
+    void OpenXrRuntime::ensureSwapchainSliceResources(Swapchain& xrSwapchain,
+                                                      uint32_t slice,
+                                                      bool forcePrivateSource) const {
         if (xrSwapchain.resolvedSlices.size() <= slice) {
             xrSwapchain.resolvedSlices.resize(slice + 1);
         }
@@ -924,7 +935,8 @@ namespace virtualdesktop_openxr {
         // committing them. A private resolved source keeps fallback commits
         // independent of the application's circular acquisition history.
         const bool privateSource =
-            m_frameGenerationMode && !m_precompositor.dlssnrSettings.enabled && (m_d3d11Context || m_d3d12CommandQueue);
+            forcePrivateSource || (m_frameGenerationMode && !m_precompositor.dlssnrSettings.enabled &&
+                                   (m_d3d11Context || m_d3d12CommandQueue));
         const bool replaceAlias =
             privateSource && xrSwapchain.appSwapchain.ovrSwapchain &&
             xrSwapchain.resolvedSlices[slice].ovrSwapchain == xrSwapchain.appSwapchain.ovrSwapchain;

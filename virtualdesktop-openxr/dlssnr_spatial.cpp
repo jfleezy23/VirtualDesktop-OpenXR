@@ -284,19 +284,7 @@ namespace virtualdesktop_openxr {
                     m_ngxParameters, "DLSSNR.LocalStructureStrength", settings.localStructureStrength);
                 nr_capture::ObserveSet(m_ngxParameters, "DLSSNR.SkinStructureStrength", settings.skinStructureStrength);
                 nr_capture::ObserveSet(m_ngxParameters, "DLSSNR.UICorrection", 0);
-                CHECK_NGXCMD(nr_capture::ObserveSdkCall(
-                    NR_EVALUATE,
-                    eye,
-                    reinterpret_cast<uint64_t>(m_dlssnrFeatureEvaluate[eye]),
-                    commandList.Commands.Get(),
-                    m_ngxParameters,
-                    &m_dlssnrFeature[eye],
-                    reinterpret_cast<uint64_t>(m_dlssnrFeatureEvaluate[eye]),
-                    reinterpret_cast<uint64_t>(m_dlssnrFeatureRelease[eye]),
-                    [&] {
-                        return m_dlssnrFeatureEvaluate[eye](
-                            commandList.Commands.Get(), m_dlssnrFeature[eye], m_ngxParameters, nullptr);
-                    }));
+                evaluateDlssnrFeature(eye, commandList.Commands.Get());
             }
             if (nrFrame < 2)
                 for (uint32_t eye = 0; eye < 2; ++eye) {
@@ -376,6 +364,7 @@ namespace virtualdesktop_openxr {
                                           nrWarmInventory && completeSubmission);
             }
             CHECK_HRESULT(nrOutputWaitResult, "m_ovrSubmissionContext->Wait(m_dlssnrOutFence.Get(), fence)");
+            observeFp8NrPair(working[0], working[1], fence);
         } catch (...) {
             if (nrFrame < 2 && nrReturnGuard && nrSubmitBegin)
                 nrEngine.finishNrSubmission(nrFrame, nrWarmSubmission, 0, *nrReturnGuard);

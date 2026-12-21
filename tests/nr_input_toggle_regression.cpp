@@ -37,6 +37,7 @@ namespace {
     std::array<std::array<unsigned, 4>, 2> expectedOffColour{{{32, 64, 96, 255}, {32, 64, 96, 255}}};
     std::function<void(const ovrLayerEyeFov&)> observeProjection;
     std::function<void(long long)> observeNativeEnd;
+    std::function<void(long long, double, double, ovrResult)> observeNativeEndTiming;
     std::function<void(ovrTextureSwapChain)> observeNativeCommit;
     std::function<ovrResult(ovrSession, ovrTextureSwapChain)> guardNativeCommit;
     std::function<void(const ovrLayerHeader* const*, unsigned)> observeNativeLayers;
@@ -48,6 +49,7 @@ namespace {
     std::function<void()> beforeFailureCleanup;
     std::function<void(XrResult)> afterFailureCleanup;
     std::function<bool(int)> inputFrameNrEnabled;
+    std::function<bool(int)> inputFrameNrBypassed;
     bool checkEnabledColourIdentity{};
     bool refreshColourEachFrame{};
     std::function<void(const D3D11_TEXTURE2D_DESC&, unsigned)> observeSubmittedColour;
@@ -231,8 +233,10 @@ namespace {
                                    const ovrViewScaleDesc* scale,
                                    const ovrLayerHeader* const* layers,
                                    unsigned count) {
+        bool timed{};
         {
             std::lock_guard lock(captureMutex);
+            timed = static_cast<bool>(observeNativeEndTiming);
             try {
                 if (observeNativeEnd) {
                     observeNativeEnd(frame);
@@ -277,7 +281,18 @@ namespace {
                 captureFailure = error.what();
             }
         }
+        const auto enter = timed ? ovr_GetTimeInSeconds() : 0.;
         const auto result = originalEnd(session, frame, scale, layers, count);
+        if (timed) {
+            const auto done = ovr_GetTimeInSeconds();
+            std::lock_guard lock(captureMutex);
+            try {
+                if (observeNativeEndTiming)
+                    observeNativeEndTiming(frame, enter, done, result);
+            } catch (const std::exception& error) {
+                captureFailure = error.what();
+            }
+        }
         ready.notify_all();
         return result;
     }
@@ -564,11 +579,28 @@ namespace virtualdesktop_openxr {
                    runtime.m_nrSpatialNeedsDrain == uncertain && !runtime.m_precompositor.pendingColourCommits[0] &&
                    runtime.m_nrSpatialLastFrame + 1 == runtime.m_frameBegun;
         }
+        static bool recoveredNativeModelRetainsScratch() {
+            const auto& runtime = *static_cast<OpenXrRuntime*>(GetInstance());
+            return runtime.m_nrNativePipeline && runtime.m_nrNativePipeline->GetNativeAnswer() &&
+                   !runtime.m_nrNativeNeedsFeatureReset && !runtime.m_nrNativeNeedsDrain &&
+                   !runtime.m_precompositor.pendingColourCommits[0];
+        }
+        static void verifyModelRecoverySourceReturn(bool expected) {
+            const auto& runtime = *static_cast<OpenXrRuntime*>(GetInstance());
+            require(runtime.m_d3d11Context && runtime.m_d3d11Device.Get() != runtime.m_ovrSubmissionDevice.Get() &&
+                        !runtime.m_frameGenerationMode && !runtime.m_deliveryTransport,
+                    "NR-only recovery test requires an independent application device without FG or Delivery");
+            require(bool(runtime.m_fgSourceFence11) == expected,
+                    "only the rejected NR frame should introduce the ordinary source return fence");
+        }
         static ID3D12Resource* nativeAnswerResource() {
             const auto& runtime = *static_cast<OpenXrRuntime*>(GetInstance());
             require(runtime.m_nrNativePipeline && runtime.m_nrNativePipeline->GetNativeAnswer(),
                     "native failure observation requires a prepared direct answer scratch");
             return runtime.m_nrNativePipeline->GetNativeAnswer();
+        }
+        static ovrTextureSwapChain nrOutputChain() {
+            return static_cast<OpenXrRuntime*>(GetInstance())->m_dlssnrOutputSwapchain;
         }
         static ID3D12Resource* publishedNrOutputResource() {
             const auto& runtime = *static_cast<OpenXrRuntime*>(GetInstance());
@@ -870,23 +902,28 @@ int VDXR_NR_TEST_ENTRYPOINT(int argc, char** argv) {
                         throw std::runtime_error(captureFailure);
                 }
                 const auto phase = frame < std::size(phases) ? phases[frame] : "steady";
-                failures += Regression::checkCaches(color.chain, "color", phase, (frame == 0 || frame == 3) && !nr);
-                if (includeDepthInput && !singleDepthInput) {
-                    failures += Regression::checkCaches(depth.chain, "depth", phase, (frame == 0 || frame == 3) && !nr);
+                const bool bypassed = inputFrameNrBypassed && inputFrameNrBypassed(frame);
+                // Recovery tests independently check the raw output and its source chain.
+                // Earlier eye imports may still exist after a model rejects the stereo pass.
+                if (!bypassed) {
+                    failures += Regression::checkCaches(color.chain, "color", phase, (frame == 0 || frame == 3) && !nr);
+                    if (includeDepthInput && !singleDepthInput)
+                        failures +=
+                            Regression::checkCaches(depth.chain, "depth", phase, (frame == 0 || frame == 3) && !nr);
                 }
                 if (singleDepthInput)
                     Regression::checkDirectDepth(depth.chain, !nr);
                 if (staticDepthReuse && (frame == 1 || frame == 4))
                     Regression::checkStaticRelease(depth.chain);
-                if (nr) {
+                if (nr && !bypassed) {
                     require(GetModuleHandleW(L"nvngx_dlssnr.dll"), "Real NR vendor module was not loaded");
                     Regression::checkRenderPreset();
                 }
-                if (frame == 4) {
+                if (frame == 4 && !bypassed) {
                     colorImportsB = Regression::imports(colorB.chain);
                     depthImportsB = Regression::imports(depthB.chain);
                 }
-                if (frame >= 5) {
+                if (frame >= 5 && !bypassed) {
                     require(colorImportsB == Regression::imports(colorB.chain) &&
                                 depthImportsB == Regression::imports(depthB.chain),
                             "Live toggling replaced a completed color/depth input generation");

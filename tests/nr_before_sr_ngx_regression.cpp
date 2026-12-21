@@ -285,9 +285,43 @@ namespace {
         Require(!color.substituted && !color.restored && calls == 0 && result == NVSDK_NGX_Result_FAIL_InvalidParameter,
                 "a failed substitution with an unrestored offset never reaches native SR");
     }
+    unsigned failedParameterDestructions{};
+
+    NVSDK_NGX_Result NVSDK_CONV RejectCapabilityMap(NVSDK_NGX_Parameter** table) {
+        *table = reinterpret_cast<NVSDK_NGX_Parameter*>(std::uintptr_t{1});
+        return NVSDK_NGX_Result_Fail;
+    }
+
+    NVSDK_NGX_Result NVSDK_CONV ObserveCapabilityDestroy(NVSDK_NGX_Parameter*) {
+        ++failedParameterDestructions;
+        return NVSDK_NGX_Result_Success;
+    }
+
+    NVSDK_NGX_Result NVSDK_CONV RejectFeature(ID3D12GraphicsCommandList*,
+                                              NVSDK_NGX_Feature,
+                                              NVSDK_NGX_Parameter*,
+                                              NVSDK_NGX_Handle** created) {
+        *created = reinterpret_cast<NVSDK_NGX_Handle*>(std::uintptr_t{1});
+        return NVSDK_NGX_Result_Fail;
+    }
+
+    void CheckFailedCapabilityMapOwnership() {
+        BeforeSrModelApi api{};
+        api.getParameters = RejectCapabilityMap;
+        api.destroyParameters = ObserveCapabilityDestroy;
+        api.create = RejectFeature;
+        Require(api.createNrFeature(nullptr, nullptr) == nullptr,
+                "a failed native feature creation may not publish an opaque output");
+        {
+            ModelParameters parameters;
+            Require(!parameters.acquire(api), "reject provider capability failure");
+        }
+        Require(failedParameterDestructions == 0, "failed capability request must not adopt or destroy an invalid map");
+    }
 } // namespace
 
 int main() {
+    CheckFailedCapabilityMapOwnership();
     CheckColorGuides();
     ParameterTable parameters;
     parameters.Set(NVSDK_NGX_Parameter_Width, 1600u);

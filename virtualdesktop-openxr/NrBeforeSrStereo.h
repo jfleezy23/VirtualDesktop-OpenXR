@@ -10,6 +10,7 @@ namespace virtualdesktop_openxr::nr_before_sr {
         std::uint64_t generation{};
         Rect output{};
         std::uint32_t sdkThread{};
+        Extent input{};
     };
     using StereoPair = std::array<StereoViewKey, 2>;
 
@@ -60,10 +61,19 @@ namespace virtualdesktop_openxr::nr_before_sr {
             return true;
         }
 
-        bool complete(bool stereoProjection) noexcept {
+        bool complete(bool stereoProjection, std::array<Extent, 2>* inputs = nullptr) noexcept {
             // Even otherwise qualified views cannot renew calibration if only one eye was treated.
             const bool valid =
                 m_open && stereoProjection && !m_invalid && !m_inFlight && m_count == m_seen.size() && m_recorded != 1;
+            if (inputs) {
+                *inputs = {};
+                if (valid && m_seen[0].input.width && m_seen[0].input.height && m_seen[1].input.width &&
+                    m_seen[1].input.height) {
+                    // Generation order remains stable when the SDK reverses its evaluation order.
+                    const auto first = m_seen[0].generation < m_seen[1].generation ? 0u : 1u;
+                    *inputs = {m_seen[first].input, m_seen[1 - first].input};
+                }
+            }
             if (valid) {
                 m_calibrated =
                     m_hasCandidate && ((matches(m_seen[0], m_candidate[0]) && matches(m_seen[1], m_candidate[1])) ||

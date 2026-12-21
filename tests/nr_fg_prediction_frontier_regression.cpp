@@ -106,7 +106,7 @@ namespace {
         return a.valid == b.valid && a.firstTarget == b.firstTarget && a.currentTarget == b.currentTarget &&
                a.period == b.period && a.nativeId == b.nativeId && a.multiplier == b.multiplier &&
                a.historyEpoch == b.historyEpoch && a.shouldRender == b.shouldRender && a.reason == b.reason &&
-               a.returnedDisplayTime == b.returnedDisplayTime;
+               a.returnedDisplayTime == b.returnedDisplayTime && a.autoMode == b.autoMode;
     }
 } // namespace
 
@@ -144,12 +144,15 @@ namespace virtualdesktop_openxr {
             require(sampled >= 0 && static_cast<uint64_t>(sampled) == expected && reservation.nativeId == expected,
                     "prediction query and new reservation start at the unissued native frontier");
         }
-        static void published(const wchar_t* backend, unsigned multiplier, bool capacity, bool valid) {
+        static void
+        published(const wchar_t* backend, unsigned multiplier, bool capacity, bool valid, unsigned nextAuto = 0) {
             OpenXrRuntime runtime;
             BackendState state;
             PredictionProbe probe;
             FrontierHooks hooks(backend, state, probe);
             seed(runtime, multiplier, true);
+            runtime.m_autoFgEnabled = nextAuto != 0;
+            runtime.m_autoFgNextMode = multiplier;
             // The initial group is genuinely accepted/rejected by public Wait.
             // An expired 3X/4X candidate owns no span; its ticketless End still
             // irrevocably publishes one ordinary native cycle.
@@ -209,6 +212,14 @@ namespace virtualdesktop_openxr {
                     std::lock_guard probeLock(probe.mutex);
                     require(!waiterDone.load() && probe.predictionIds.size() == 1,
                             "early public Wait blocks in capacity before its prediction sample");
+                    if (nextAuto) {
+                        // Re-enable synthesis for the next group. For 2x the real worker will
+                        // publish its 3x startup decision as the held group drains. For 4x
+                        // also emulate a capability downgrade while the caller is parked.
+                        if (multiplier == 4)
+                            runtime.m_autoFgMaxMode = nextAuto;
+                        runtime.m_fgDesiredMultiplier = multiplier;
+                    }
                 }
                 state.release();
                 waiter.join();
@@ -221,8 +232,17 @@ namespace virtualdesktop_openxr {
             } else {
                 next = wait(runtime);
             }
-            require(runtime.m_fgWaitedReservation.valid && runtime.m_fgWaitedReservation.multiplier == 1,
-                    "new ordinary reservation remains eligible after fallback");
+            if (nextAuto) {
+                std::cout << "AUTO_CAPACITY before=" << multiplier << " latest=" << runtime.m_autoFgNextMode.load()
+                          << " cap=" << runtime.m_autoFgMaxMode.load()
+                          << " reserved=" << runtime.m_fgWaitedReservation.multiplier
+                          << " requested=" << runtime.m_fgWaitedReservation.autoMode << '\n';
+                require(runtime.m_autoFgNextMode.load() == nextAuto, "real worker published its startup decision");
+            }
+            require(runtime.m_fgWaitedReservation.valid &&
+                        runtime.m_fgWaitedReservation.multiplier == (nextAuto ? nextAuto : 1u) &&
+                        runtime.m_fgWaitedReservation.autoMode == nextAuto,
+                    "the new reservation uses the current Auto decision and capability after capacity returns");
             prediction(probe, published, runtime.m_fgWaitedReservation);
             require(runtime.m_fgWaitedReservation.nativeId >= runtime.m_fgPublishedEndNativeId.load(),
                     "new reservation never reuses an irrevocably published native position");
@@ -330,20 +350,29 @@ namespace virtualdesktop_openxr {
             RuntimeInputRegression::stop(runtime, state);
             cleanup.Deactivate();
         }
-        static void discard(const wchar_t* backend, unsigned multiplier) {
+        static void discard(const wchar_t* backend, unsigned multiplier, bool changeMode = false) {
             OpenXrRuntime runtime;
             BackendState state;
             PredictionProbe probe;
             FrontierHooks hooks(backend, state, probe);
             seed(runtime, multiplier, true);
+            runtime.m_autoFgEnabled = changeMode;
+            runtime.m_autoFgNextMode = multiplier;
             runtime.m_fgNextReservedNativeId = 27;
             runtime.m_fgWorkerGroupNativeId = runtime.m_fgPublishedEndNativeId = 27;
             auto cleanup = MakeScopeGuard([&] { RuntimeInputRegression::stop(runtime, state); });
             wait(runtime);
             require(runtime.xrBeginFrame(reinterpret_cast<XrSession>(1), nullptr) == XR_SUCCESS,
                     "first discard control Begin succeeds");
+            const auto first = runtime.m_fgBegunReservation;
+            const unsigned next = changeMode ? 2u : multiplier;
+            runtime.m_autoFgNextMode = next;
             const auto second = wait(runtime);
-            require(runtime.m_fgNextReservedNativeId == 27 + 2 * multiplier,
+            require(sameReservation(first, runtime.m_fgBegunReservation) &&
+                        runtime.m_fgWaitedReservation.multiplier == next &&
+                        runtime.m_fgWaitedReservation.autoMode == (changeMode ? next : 0),
+                    "a new decision applies only to a future public Wait");
+            require(runtime.m_fgNextReservedNativeId == 27 + multiplier + next,
                     "two issued public candidates initially reserve both original spans");
             require(runtime.xrBeginFrame(reinterpret_cast<XrSession>(1), nullptr) == XR_FRAME_DISCARDED,
                     "second Begin without End genuinely discards the earlier frame");
@@ -351,8 +380,14 @@ namespace virtualdesktop_openxr {
             require(begun.reason == PredictionReservationReason::discarded && !begun.valid &&
                         runtime.m_fgTimelineReanchor.load(),
                     "actual discard requests retained timeline recovery");
-            wait(runtime);
-            prediction(probe, 27 + multiplier, runtime.m_fgWaitedReservation);
+            if (changeMode)
+                runtime.m_autoFgNextMode = 1;
+            const auto third = wait(runtime);
+            prediction(probe, 27 + next, runtime.m_fgWaitedReservation);
+            require(!changeMode || (third.predictedDisplayPeriod == runtime.m_fgWaitedReservation.period &&
+                                    runtime.m_fgWaitedReservation.multiplier == 1 &&
+                                    runtime.m_fgWaitedReservation.autoMode == 1 && begun.autoMode == next),
+                    "native recovery latches one slot and keeps the discarded 2x prediction intact");
             require(sameReservation(begun, runtime.m_fgBegunReservation) &&
                         begun.returnedDisplayTime == second.predictedDisplayTime,
                     "discard can lower the unissued frontier while preserving the current public timestamp");
@@ -398,6 +433,9 @@ int wmain(int argc, wchar_t** argv) {
             run(L"monotonic-" + suffix, [&] { Regression::controls(argv[1], multiplier, false, true); });
         }
     }
+    run(L"auto-capacity-decision", [&] { Regression::published(argv[1], 2, true, true, 3); });
+    run(L"auto-capacity-limit", [&] { Regression::published(argv[1], 4, true, true, 3); });
+    run(L"auto-discard", [&] { Regression::discard(argv[1], 3, true); });
     run(L"retained-2", [&] { Regression::retainedTwo(argv[1]); });
     if (!ran) {
         std::cerr << "FAIL: unknown prediction-frontier case\n";

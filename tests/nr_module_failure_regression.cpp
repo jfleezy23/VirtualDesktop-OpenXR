@@ -315,14 +315,30 @@ int main(int argc, char** argv) {
         end.layers = &header;
         std::array<uint32_t, 5> stats{};
         if (mode == "missing-export") {
-            std::cout << "FIRST EndFrame with incomplete module\n";
-            requireResult(xrEndFrame(session, &end), XR_ERROR_RUNTIME_FAILURE, "first EndFrame");
-            std::cout << "RETRY same EndFrame with incomplete module\n";
-            requireResult(xrEndFrame(session, &end), XR_ERROR_RUNTIME_FAILURE, "retry EndFrame");
+            std::cout << "Original stereo EndFrame with incomplete module\n";
+            XR_CHECK(xrEndFrame(session, &end));
+
+            XrFrameState nextState{XR_TYPE_FRAME_STATE};
+            XR_CHECK(xrWaitFrame(session, &wait, &nextState));
+            XR_CHECK(xrBeginFrame(session, &frameBegin));
+            XR_CHECK(xrAcquireSwapchainImage(chain, &acquire, &index));
+            XR_CHECK(xrWaitSwapchainImage(chain, &imageWait));
+            std::fill(input.begin(), input.end(), 0xff326484u);
+            for (uint32_t eye = 0; eye < 2; ++eye)
+                context->UpdateSubresource(images[index].texture,
+                                           D3D11CalcSubresource(0, eye, 1),
+                                           nullptr,
+                                           input.data(),
+                                           width * 4,
+                                           width * height * 4);
+            XR_CHECK(xrReleaseSwapchainImage(chain, &release));
+            end.displayTime = nextState.predictedDisplayTime;
+            std::cout << "Fresh original stereo frame without retrying incomplete dispatch\n";
+            XR_CHECK(xrEndFrame(session, &end));
             getStats(stats.data(), static_cast<uint32_t>(stats.size()));
             if (stats[0] || stats[1] || stats[2])
                 throw std::runtime_error("Incomplete module published callable NGX state");
-            requireResult(xrDestroyInstance(instance), XR_SUCCESS, "DestroyInstance after failed frames");
+            requireResult(xrDestroyInstance(instance), XR_SUCCESS, "DestroyInstance after original stereo fallback");
         } else {
             XR_CHECK(xrEndFrame(session, &end));
             wchar_t name[64]{};

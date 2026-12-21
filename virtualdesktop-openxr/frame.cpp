@@ -23,6 +23,7 @@
 #include "pch.h"
 #include "NrBeforeSr.h"
 #include "NrBeforeSrLayers.h"
+#include "PairCaptureNrEngine.h"
 #include "PairCaptureNrReturnGuard.h"
 
 #include <array>
@@ -30,6 +31,7 @@
 #include "depth_projection.h"
 #include "log.h"
 #include "runtime.h"
+#include "nr_model_weights.h"
 #include "utils.h"
 
 #include "AlphaBlendingCS.h"
@@ -184,9 +186,11 @@ namespace virtualdesktop_openxr {
 
             // Capacity can release the frame lock while the worker advances
             // its native frontier. Reconcile only after reacquiring that lock.
-            const bool useEarlierWait =
-                !m_useDeferredFrameWait.load(std::memory_order_relaxed) ||
-                (m_frameGenerationMode == 3 && m_hubrisFrameGeneration.load(std::memory_order_acquire));
+            const auto currentAutoMode = [&] { return (std::min)(m_autoFgNextMode.load(), m_autoFgMaxMode.load()); };
+            const bool deferred = m_useDeferredFrameWait.load(std::memory_order_relaxed);
+            const bool waitDependsOnMode = deferred && m_hubrisFrameGeneration.load(std::memory_order_acquire);
+            const auto waitMode = waitDependsOnMode && m_autoFgEnabled ? currentAutoMode() : m_frameGenerationMode;
+            const bool useEarlierWait = !deferred || (waitDependsOnMode && waitMode == 3);
             if (m_useAsyncSubmission && useEarlierWait) {
                 const bool doRunningStart = m_useRunningStart.load(std::memory_order_relaxed);
                 const double predictedFrameDuration = m_predictedFrameDuration;
@@ -238,13 +242,21 @@ namespace virtualdesktop_openxr {
                 if (m_fgLastReservedTime && m_fgLastReservedTime <= INT64_MAX - period) {
                     first = std::max(first, m_fgLastReservedTime + period);
                 }
-                const auto multiplier = m_fgDesiredMultiplier.load();
+                // Use the latest decision unless it would change the wait path we already took.
+                // Leave that decision pending for the next Wait. A reduced capacity always wins.
+                auto autoMode = m_autoFgEnabled ? currentAutoMode() : 0u;
+                if (waitDependsOnMode && m_autoFgEnabled && (waitMode == 3) != (autoMode == 3)) {
+                    autoMode = (std::min)(waitMode, m_autoFgMaxMode.load());
+                }
+                const auto desired = m_fgDesiredMultiplier.load();
+                const auto multiplier = autoMode && desired > 1 ? autoMode : desired;
                 m_fgWaitedReservation = m_frameGenerationCadence.reserve(ovrTimeToXrTime(now),
                                                                          first,
                                                                          period,
                                                                          multiplier,
                                                                          m_fgNextReservedNativeId,
                                                                          !!frameState->shouldRender);
+                m_fgWaitedReservation.autoMode = autoMode;
                 m_fgWaitedReservation.historyEpoch = m_fgHistoryEpoch;
                 m_fgWaitedReservation.shouldRender = !!frameState->shouldRender;
                 if (m_fgWaitedReservation.valid ||
@@ -413,6 +425,8 @@ namespace virtualdesktop_openxr {
 
             // Start app timers.
             m_renderTimerApp.start();
+            if (m_autoFgEnabled)
+                m_fgBegunReservation.appStartSeconds = ovr_GetTimeInSeconds();
             if (m_gpuTimerApp[m_currentTimerIndex]) {
                 m_gpuTimerApp[m_currentTimerIndex]->start();
             }
@@ -458,6 +472,9 @@ namespace virtualdesktop_openxr {
 
     // https://www.khronos.org/registry/OpenXR/specs/1.0/html/xrspec.html#xrEndFrame
     XrResult OpenXrRuntime::xrEndFrame(XrSession session, const XrFrameEndInfo* frameEndInfo) {
+        // Sample when the application calls End, before our swapchain/frame locks.
+        // Waiting inside the runtime must not turn a timely game frame into an app-side miss.
+        const double appCalledEnd = m_autoFgNextMode.load(std::memory_order_relaxed) ? ovr_GetTimeInSeconds() : 0.;
         if (frameEndInfo->type != XR_TYPE_FRAME_END_INFO) {
             return XR_ERROR_VALIDATION_FAILURE;
         }
@@ -523,6 +540,13 @@ namespace virtualdesktop_openxr {
             CHECK_MSG(!m_fgTransactionForFrame.ticket.token, "Unpublished FG transaction; refusing frame processing");
 
             m_renderTimerApp.stop();
+            if (m_autoFgEnabled) {
+                auto& sample = m_fgBegunReservation;
+                sample.sourceEndSeconds = appCalledEnd;
+                sample.appCpuMs = (sample.sourceEndSeconds - sample.appStartSeconds) * 1000.;
+                // The existing GPU timer is delayed. Only steady windows use it.
+                sample.appGpuMs = m_lastGpuFrameTimeUs * .001;
+            }
             if (m_gpuTimerApp[m_currentTimerIndex]) {
                 m_gpuTimerApp[m_currentTimerIndex]->stop();
             }
@@ -541,7 +565,13 @@ namespace virtualdesktop_openxr {
                 ++m_fenceValue;
                 CHECK_HRCMD(m_d3d11Context->Signal(m_d3d11Fence.Get(), m_fenceValue));
                 earlyAppFence = m_fenceValue;
-                dispatchEnter = traceDispatch ? ovr_GetTimeInSeconds() : 0.;
+                const bool observeNativeFence = m_autoFgEnabled && m_fgBegunReservation.autoMode == 1;
+                dispatchEnter = traceDispatch || observeNativeFence ? ovr_GetTimeInSeconds() : 0.;
+                if (observeNativeFence) {
+                    m_fgBegunReservation.nativeAppFenceValue = earlyAppFence;
+                    m_fgBegunReservation.nativeAppFenceDomain = reinterpret_cast<uintptr_t>(m_d3d11Fence.Get());
+                    m_fgBegunReservation.nativeAppFenceIssued = dispatchEnter;
+                }
                 m_d3d11Context->Flush();
                 appFlushed = true;
                 dispatchReturn = traceDispatch ? ovr_GetTimeInSeconds() : 0.;
@@ -552,6 +582,7 @@ namespace virtualdesktop_openxr {
             // a settings change during capacity cannot turn an accepted GPU wait
             // into a CPU drain halfway through the frame.
             m_precompositor.earlyNrPermission = false;
+            m_precompositor.nrFallbackReadsApplicationImages = false;
             m_precompositor.syncGpuWorkOverride.reset();
             m_precompositor.compositorDepthOverride.reset();
             auto clearEarlyPolicy = MakeScopeGuard([&] {
@@ -566,6 +597,14 @@ namespace virtualdesktop_openxr {
                 }
             });
             std::optional<nr_capture::SourceReturnGuard> nrSourceReturnGuard;
+            const auto readCompositorNrSettings = [&] {
+                std::unique_lock settingsLock(m_dlssnrSettingsMutex);
+                auto settings = m_dlssnrSettings;
+                if (m_usingBeforeSrNr.load(std::memory_order_acquire) ||
+                    (settings.enabled && nrProviderUnavailableForFrame()))
+                    settings.enabled = false;
+                return settings;
+            };
             const auto initializePrecompositor = [&](const DlssnrSettings* acceptedSettings) {
                 // A prior failed NR handoff must settle before any new source
                 // resolves, even if NR is now disabled for this frame.
@@ -584,14 +623,7 @@ namespace virtualdesktop_openxr {
                 m_deliveryForFrame = {};
                 m_precompositor.pendingColourCommits = {};
                 m_precompositor.sharpenFactor = m_sharpenFactor.load(std::memory_order_relaxed);
-                if (acceptedSettings) {
-                    m_precompositor.dlssnrSettings = *acceptedSettings;
-                } else {
-                    std::unique_lock lock(m_dlssnrSettingsMutex);
-                    m_precompositor.dlssnrSettings = m_dlssnrSettings;
-                    if (m_usingBeforeSrNr.load(std::memory_order_acquire))
-                        m_precompositor.dlssnrSettings.enabled = false;
-                }
+                m_precompositor.dlssnrSettings = acceptedSettings ? *acceptedSettings : readCompositorNrSettings();
                 nrSourceReturnGuard.emplace();
                 observePrivateNrRawFrame(*frameEndInfo);
             };
@@ -676,12 +708,8 @@ namespace virtualdesktop_openxr {
             // disabled settings too: a live enable during capacity starts next
             // frame instead of reintroducing a late NR execution.
             std::optional<DlssnrSettings> frameNrSettings;
-            if (earlyDispatchEligible && m_deliveryTransport) {
-                std::unique_lock settingsLock(m_dlssnrSettingsMutex);
-                frameNrSettings = m_dlssnrSettings;
-                if (m_usingBeforeSrNr.load(std::memory_order_acquire))
-                    frameNrSettings->enabled = false;
-            }
+            if (earlyDispatchEligible && m_deliveryTransport)
+                frameNrSettings = readCompositorNrSettings();
             const auto stagingSerial = m_frameBegun;
             bool hasNrProjection{};
             if (frameNrSettings && frameNrSettings->enabled) {
@@ -694,7 +722,7 @@ namespace virtualdesktop_openxr {
             bool earlyFlowAttempted{};
             bool earlySourcesPending{};
             auto protectUnpublishedSources = MakeScopeGuard([&] {
-                if (!earlySourcesPending)
+                if (!earlySourcesPending && !m_precompositor.nrFallbackReadsApplicationImages)
                     return;
                 try {
                     if (m_frameGenerationMode && !contextLease.owns_lock())
@@ -896,13 +924,60 @@ namespace virtualdesktop_openxr {
                 layersAllocator.push_back({});
                 layersAllocator.back().Header.Type = ovrLayerType_Disabled;
             }
+            nr_before_sr::BeforeSrFrameObservation beforeSrObservation;
+            auto beforeSrAppearance =
+                m_autoFgEnabled && m_observingBeforeSr
+                    ? nr_before_sr::EndBeforeSrFrame(nr_before_sr::HasStereoProjectionWithOptionalQuads(*frameEndInfo),
+                                                     beforeSrObservation)
+                    : std::nullopt;
+            // Use the same frame for the workload and NR floor. Before-upscale NR latches
+            // at BeginFrame, while compositor NR can be rejected during layer processing.
+            const bool beforeSrEnabled =
+                beforeSrObservation.enabled && m_usingBeforeSrNr.load(std::memory_order_acquire);
+            if (m_autoFgEnabled)
+                m_fgBegunReservation.autoNrEnabled = beforeSrEnabled || m_precompositor.dlssnrSettings.enabled;
+            if (m_autoFgEnabled && m_fgBegunReservation.shouldRender && m_sessionState == XR_SESSION_STATE_FOCUSED &&
+                m_hmdStatus.IsVisible && nr_before_sr::HasStereoProjectionWithOptionalQuads(*frameEndInfo)) {
+                // These handles and their rectangles were validated during layer processing.
+                const auto& projection =
+                    *reinterpret_cast<const XrCompositionLayerProjection*>(frameEndInfo->layers[0]);
+                const auto& settings = m_precompositor.dlssnrSettings;
+                auto& sample = m_fgBegunReservation;
+                sample.autoGameplay = true;
+                for (unsigned eye = 0; eye < 2; ++eye) {
+                    const auto& image = projection.views[eye].subImage;
+                    const auto& chain = *reinterpret_cast<const Swapchain*>(image.swapchain);
+                    const auto released = std::make_pair(image.swapchain, chain.releaseSerial);
+                    sample.autoGameplay &= released != m_autoFgLastInputs[eye] &&
+                                           !(chain.xrDesc.createFlags & XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT);
+                    m_autoFgLastInputs[eye] = released;
+                    sample.workload[eye * 2] = image.imageRect.extent.width;
+                    sample.workload[eye * 2 + 1] = image.imageRect.extent.height;
+                    sample.workload[7 + eye] = chain.xrDesc.format;
+                }
+                sample.workload[4] = beforeSrEnabled ? 2 : settings.enabled ? 1 : 0;
+                if (beforeSrEnabled) {
+                    for (unsigned i = 0; i < beforeSrObservation.inputs.size(); ++i) {
+                        const auto offset = PredictionReservation::beforeSrInputOffset + 2 * i;
+                        sample.workload[offset] = beforeSrObservation.inputs[i].width;
+                        sample.workload[offset + 1] = beforeSrObservation.inputs[i].height;
+                    }
+                } else if (settings.enabled) {
+                    sample.workload[5] = settings.processingResolution;
+                    sample.workload[6] = std::lround(settings.foveationSize * 100);
+                }
+            }
             const bool captured = m_frameGenerationMode && prepareFrameGeneration(*frameEndInfo, &earlyFlowSources);
             if (m_liveStatus.available()) {
                 // Read context state under the existing producer lease. Publishing
                 // the packet below can already let the worker use that state.
                 const bool active = m_frameGeneration && m_frameGeneration->initialized();
                 m_liveProducer.context = active;
-                m_liveProducer.mode = active ? m_frameGenerationMode : 0;
+                m_liveProducer.mode = active ? (m_autoFgEnabled ? (captured && !m_fgTransactionForFrame.ticket.prime
+                                                                       ? m_fgBegunReservation.multiplier
+                                                                       : 0u)
+                                                                : m_frameGenerationMode)
+                                             : 0u;
                 m_liveProducer.backend = active ? m_frameGenerationBackend : live_status::Unknown;
                 m_liveProducer.depth = active ? m_frameGeneration->negotiatedDepthMode() : live_status::Unknown;
             }
@@ -955,12 +1030,13 @@ namespace virtualdesktop_openxr {
             } else if (m_deliveryTransport && !captured) {
                 m_deliveryForFrame = prepareDeliveryLayers(layersAllocator, m_frameBegun);
             }
-            if (m_frameGenerationMode || m_deliveryTransport) {
+            if (m_frameGenerationMode || m_deliveryTransport || m_precompositor.nrFallbackReadsApplicationImages) {
                 // Fallback also reads newly private ordinary source images.
                 // Protect application reuse whether FG accepted this input or
                 // submitted the complete original layers instead.
                 protectFrameGenerationSources(!captured || capturedHud);
                 earlySourcesPending = false;
+                m_precompositor.nrFallbackReadsApplicationImages = false;
             }
 
             // Dirty belongs to the whole source. A deferred direct static
@@ -1104,10 +1180,9 @@ namespace virtualdesktop_openxr {
             }
 
             m_frameCompleted = m_frameBegun;
-            const auto beforeSrAppearance =
-                m_observingBeforeSr
-                    ? nr_before_sr::EndBeforeSrFrame(nr_before_sr::HasStereoProjectionWithOptionalQuads(*frameEndInfo))
-                    : std::nullopt;
+            if (!m_autoFgEnabled && m_observingBeforeSr)
+                beforeSrAppearance =
+                    nr_before_sr::EndBeforeSrFrame(nr_before_sr::HasStereoProjectionWithOptionalQuads(*frameEndInfo));
             updateSessionState();
 
             m_currentTimerIndex = (m_currentTimerIndex + 1) % k_numGpuTimers;
@@ -1182,7 +1257,7 @@ namespace virtualdesktop_openxr {
                                         ? *m_precompositor.compositorDepthOverride
                                         : m_shouldUseDepth.load(std::memory_order_relaxed) || m_isConformanceTest;
         const bool needUpscaling = m_precompositor.isFirstProjectionLayer && (canUpscale || canSharpen);
-        const bool needUplifting = m_precompositor.isFirstProjectionLayer && m_precompositor.dlssnrSettings.enabled;
+        bool needUplifting = m_precompositor.isFirstProjectionLayer && m_precompositor.dlssnrSettings.enabled;
 
         // Guide camera eligibility and compositor restoration must use the same
         // IPD sample even if a concurrent locate publishes another view.
@@ -1194,8 +1269,11 @@ namespace virtualdesktop_openxr {
 
         // FG-only and ordinary sessions do not need NGX or an NR device. Keep
         // live NR toggling by initializing before the first NR resource import.
-        if (colour && needUplifting && !m_dlssnrResourcesInitialized) {
-            initializeDlssnrResources();
+        if (colour && needUplifting && !m_dlssnrResourcesInitialized && !initializeDlssnrResources()) {
+            // Direct model initialization was quarantined before any source import.
+            // Use the ordinary stereo color path, including sharpening and FG.
+            m_precompositor.dlssnrSettings.enabled = false;
+            needUplifting = false;
         }
 
         const XrSwapchainSubImage* subImages[xr::StereoView::Count] = {};
@@ -1447,10 +1525,56 @@ namespace virtualdesktop_openxr {
 
         // Run Neural Rendering if needed.
         if (colour && needUplifting) {
-            upliftLayer(subImages, depthSubImages, depthInverted, layer.EyeFov, !needUpscaling, producerLease);
-            // Both NGX evaluations and submission/output ordering succeeded on
-            // either the native or spatial path. Pose-only staging skips this.
-            ++m_liveProducer.nrPairs;
+            try {
+                upliftLayer(subImages, depthSubImages, depthInverted, layer.EyeFov, !needUpscaling, producerLease);
+                // Count only complete stereo work after submission and output ordering.
+                ++m_liveProducer.nrPairs;
+            } catch (const NrModelRecordingRejected&) {
+                if (m_nrNativeNeedsDrain || m_nrSpatialNeedsDrain)
+                    throw;
+                CHECK_HRCMD(m_ovrSubmissionDevice->GetDeviceRemovedReason());
+                CHECK_HRCMD(m_dlssnrDevice->GetDeviceRemovedReason());
+                // The NR recording was discarded before any execution. Retain
+                // older features until normal teardown, including any prior
+                // submitted work still referencing them.
+                m_nrNativeNeedsFeatureReset = false;
+                m_nrSpatialNeedsFeatureReset = false;
+                nr_capture::captureEngine().abandonModelSample(m_frameBegun);
+                m_precompositor.dlssnrSettings.enabled = false;
+                // Returning EndFrame permits reuse on a separate application
+                // queue. Any fault-only copy or postFX needs that return edge
+                // even when frame generation and delivery transport are off.
+                m_precompositor.nrFallbackReadsApplicationImages =
+                    m_d3d12CommandQueue || (m_d3d11Context && m_d3d11Device.Get() != m_ovrSubmissionDevice.Get());
+
+                const auto ordinarySource = [&](const XrSwapchainSubImage& sub,
+                                                ovrTextureSwapChain& chain) -> const SwapchainSlice& {
+                    auto& swapchain = *reinterpret_cast<Swapchain*>(sub.swapchain);
+                    const auto slice = sub.imageArrayIndex;
+                    auto& resolved = swapchain.resolvedSlices[slice];
+                    const auto key = std::make_pair(&swapchain, slice);
+                    // A deferred direct alias may have wrapped since the last
+                    // ordinary EndFrame. Promote it only on the fault frame.
+                    // An already committed alias can be reused as-is.
+                    if (resolved.ovrSwapchain == swapchain.appSwapchain.ovrSwapchain &&
+                        std::binary_search(m_precompositor.pendingSwapchainCommits.begin(),
+                                           m_precompositor.pendingSwapchainCommits.end(),
+                                           key)) {
+                        resolveSwapchainImage(swapchain, slice, m_precompositor.resolvedSwapchainImages, true, true);
+                    }
+                    chain = resolved.ovrSwapchain;
+                    return resolved;
+                };
+                for (uint32_t eye = 0; eye < xr::StereoView::Count; ++eye) {
+                    if (!needUpscaling) {
+                        const auto& raw = ordinarySource(*subImages[eye], layer.EyeFov.ColorTexture[eye]);
+                        if (m_frameGenerationMode)
+                            m_precompositor.finalColour[eye] = raw.images[raw.lastCommittedIndex];
+                    }
+                    if (layer.Header.Type == ovrLayerType_EyeFovDepth && depthSubImages[eye])
+                        ordinarySource(*depthSubImages[eye], layer.EyeFovDepth.DepthTexture[eye]);
+                }
+            }
         }
 
         // Run the upscaler or sharpening if needed.

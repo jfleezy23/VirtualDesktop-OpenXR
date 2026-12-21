@@ -6,6 +6,7 @@
 #define main retainedInteropFixtureMain
 #include "nr_fg_integration_regression.cpp"
 #undef main
+#include <future>
 
 namespace {
     std::wstring allocationFault;
@@ -22,7 +23,13 @@ namespace {
                                        const ovrTextureSwapChainDesc* desc,
                                        ovrTextureSwapChain* chain) {
         ++allocationAttempts;
-        if (allocationFault == L"allocation-create" && allocationAttempts == allocationFailureAt) {
+        const auto activeChains = allocatedChains - destroyedChains;
+        if (allocationFault == L"allocation-auto-sdk-error" && activeChains == 2) {
+            return ++injectedAllocationFailures == 1 ? ovrError_MemoryAllocationFailure : ovrError_RuntimeException;
+        }
+        if ((allocationFault == L"allocation-auto-budget" && activeChains >= 3) ||
+            (allocationFault == L"allocation-auto-too-small" && activeChains >= 2) ||
+            (allocationFault == L"allocation-create" && allocationAttempts == allocationFailureAt)) {
             ++injectedAllocationFailures;
             return ovrError_MemoryAllocationFailure;
         }
@@ -115,6 +122,37 @@ namespace {
     double OVR_CDECL capacityTime() {
         return capacityClockTime.load();
     }
+
+    // Observe the real wait in this MSVC-only fixture. Only callers about to
+    // enter a runtime admission helper arm the thread-local entry event.
+    struct WaitEntryObserver {
+        inline static thread_local HANDLE entryEvent{};
+        inline static decltype(&_Cnd_wait) original = _Cnd_wait;
+        static _Thrd_result __cdecl enter(_Cnd_t condition, _Mtx_t mutex) noexcept {
+            if (entryEvent)
+                SetEvent(std::exchange(entryEvent, nullptr));
+            return original(condition, mutex);
+        }
+        WaitEntryObserver() {
+            checkDetour(DetourTransactionBegin());
+            auto abort = MakeScopeGuard([] { DetourTransactionAbort(); });
+            checkDetour(DetourUpdateThread(GetCurrentThread()));
+            checkDetour(DetourAttach(reinterpret_cast<PVOID*>(&original), enter));
+            checkDetour(DetourTransactionCommit());
+            abort.Deactivate();
+        }
+        ~WaitEntryObserver() {
+            if (DetourTransactionBegin() != NO_ERROR)
+                std::_Exit(2);
+            if (DetourUpdateThread(GetCurrentThread()) != NO_ERROR ||
+                DetourDetach(reinterpret_cast<PVOID*>(&original), enter) != NO_ERROR ||
+                DetourTransactionCommit() != NO_ERROR) {
+                DetourTransactionAbort();
+                std::_Exit(2);
+            }
+        }
+    };
+
     // Capacity admission deliberately parks End and schedules another thread.
     // Its correctness must not depend on CPU readback/scheduler overhead fitting
     // inside the synthetic deadline. Native Wait advances this fixture clock;
@@ -702,17 +740,26 @@ namespace virtualdesktop_openxr {
             end.displayTime = 1000000000;
             end.layerCount = 1;
             end.layers = layers;
-            AllocationHooks failures(scenario, multiplier);
+            const bool limitedBudget =
+                scenario == L"allocation-auto-budget" || scenario == L"allocation-auto-too-small";
+            const bool secondSdkError = scenario == L"allocation-auto-sdk-error";
+            const bool autoRetry = scenario == L"allocation-auto-retry" || limitedBudget || secondSdkError;
+            require(!autoRetry || multiplier == 4, "Auto retry begins with 4x capacity");
+            runtime.m_autoFgEnabled = autoRetry;
+            AllocationHooks failures(scenario == L"allocation-auto-retry" ? L"allocation-create" : scenario,
+                                     multiplier);
             auto cleanup = MakeScopeGuard([&] { runtime.cleanupSessionResources(); });
             const auto previousHome = dllHome;
             auto restoreHome = MakeScopeGuard([&] { dllHome = previousHome; });
             const bool countAllocations = scenario == L"allocation-count" || scenario == L"allocation-resize";
-            if (countAllocations) {
+            if (countAllocations || autoRetry) {
                 dllHome = std::filesystem::absolute(module).parent_path();
                 runtime.m_frameBegun = 1;
                 runtime.m_fgBegunReservation = runtime.m_frameGenerationCadence.reserve(
                     1000000000 - multiplier * 10000000, 1010000000 - multiplier * 10000000, 10000000, multiplier, 0);
                 end.displayTime = runtime.m_fgBegunReservation.currentTarget;
+                if (autoRetry)
+                    runtime.m_fgBegunReservation.autoMode = 3;
                 for (unsigned eye = 0; eye < 2; ++eye) {
                     projection.Viewport[eye].Pos = {static_cast<int>(eye * eyeWidth), 0};
                     projection.RenderPose[eye].Orientation.w = 1.f;
@@ -761,6 +808,86 @@ namespace virtualdesktop_openxr {
             require(injectedAllocationFailures == 1,
                     "the intended failure fired after earlier real chains were allocated");
             require(!failure && !accepted, "optional allocation failure preserves the original NR submission");
+            if (autoRetry) {
+                require(!runtime.m_frameGenerationUnavailable && !runtime.m_frameGeneration &&
+                            !runtime.m_fgTransactionForFrame.ticket.token && runtime.m_autoFgMaxMode == 3 &&
+                            runtime.m_autoFgNextMode == 3 && destroyedChains == allocatedChains &&
+                            allocatedChains == (scenario == L"allocation-auto-budget" ? 3u : 2u),
+                        "Auto retires partial 4x allocation and schedules a 3x retry without accepting work");
+                require(runtime.m_precompositor.dlssnrSettings.enabled && runtime.m_precompositor.finalColour[0] &&
+                            runtime.m_precompositor.finalColour[1] && runtime.m_layersForFrame.size() == 1,
+                        "failed Auto allocation retains both NR eyes and the original layer");
+                ++runtime.m_frameBegun;
+                runtime.m_fgBegunReservation = runtime.m_frameGenerationCadence.reserve(
+                    end.displayTime, end.displayTime + 10000000, 10000000, 3, 0);
+                runtime.m_fgBegunReservation.autoMode = 3;
+                end.displayTime = runtime.m_fgBegunReservation.currentTarget;
+                if (secondSdkError) {
+                    require(!runtime.prepareFrameGeneration(end) && runtime.m_frameGenerationUnavailable &&
+                                runtime.m_autoFgMaxMode == 3 && destroyedChains == allocatedChains &&
+                                injectedAllocationFailures == 2,
+                            "a non-memory SDK failure at 3x does not trigger a 2x allocation retry");
+                    runtime.cleanupSessionResources();
+                    cleanup.Deactivate();
+                    hw.gpu.noErrors();
+                    return;
+                }
+                if (limitedBudget) {
+                    require(!runtime.prepareFrameGeneration(end) && !runtime.m_frameGenerationUnavailable &&
+                                runtime.m_autoFgMaxMode == 2 && runtime.m_autoFgNextMode == 2 &&
+                                !runtime.m_fgTransactionForFrame.ticket.token && destroyedChains == allocatedChains,
+                            "a second allocation failure must offer the viable 2x layout");
+                    require(runtime.m_precompositor.dlssnrSettings.enabled && runtime.m_precompositor.finalColour[0] &&
+                                runtime.m_precompositor.finalColour[1],
+                            "2x retry preserves both NR inputs");
+                    ++runtime.m_frameBegun;
+                    runtime.m_fgBegunReservation = runtime.m_frameGenerationCadence.reserve(
+                        end.displayTime, end.displayTime + 10000000, 10000000, 2, 0);
+                    runtime.m_fgBegunReservation.autoMode = 2;
+                    end.displayTime = runtime.m_fgBegunReservation.currentTarget;
+                    if (scenario == L"allocation-auto-too-small") {
+                        require(!runtime.prepareFrameGeneration(end) && runtime.m_frameGenerationUnavailable &&
+                                    destroyedChains == allocatedChains && injectedAllocationFailures == 3,
+                                "when even 2x cannot allocate, retire partial output and stop retrying");
+                        const auto attempts = allocationAttempts;
+                        require(!runtime.prepareFrameGeneration(end) && allocationAttempts == attempts,
+                                "an exhausted Auto allocation does not churn on future frames");
+                        runtime.cleanupSessionResources();
+                        cleanup.Deactivate();
+                        hw.gpu.noErrors();
+                        return;
+                    }
+                }
+                const auto capacity = limitedBudget ? 2u : 3u;
+                require(runtime.prepareFrameGeneration(end) && runtime.m_fgTransactionForFrame.ticket.prime &&
+                            runtime.m_fgTransactionForFrame.slots.count == 1 &&
+                            !runtime.m_fgPresentationBanks[0][3].ovrSwapchain &&
+                            allocatedChains - destroyedChains == capacity + 1 && runtime.m_autoFgMaxMode == capacity,
+                        "the fitting Auto layout primes on the next eligible input");
+                if (limitedBudget) {
+                    auto& transaction = runtime.m_fgTransactionForFrame;
+                    hw.await(*runtime.m_frameGeneration, transaction);
+                    hw.retire(*runtime.m_frameGeneration, transaction);
+                    ++runtime.m_frameBegun;
+                    runtime.m_fgBegunReservation = runtime.m_frameGenerationCadence.reserve(
+                        end.displayTime, end.displayTime + 10000000, 10000000, 2, 2);
+                    runtime.m_fgBegunReservation.autoMode = 2;
+                    end.displayTime = runtime.m_fgBegunReservation.currentTarget;
+                    require(runtime.prepareFrameGeneration(end) && !transaction.ticket.prime &&
+                                transaction.slots.count == 2 && (transaction.ticket.role_mask & 1u),
+                            "the smaller layout generates its midpoint from the next stereo pair");
+                    hw.await(*runtime.m_frameGeneration, transaction);
+                    hw.retire(*runtime.m_frameGeneration, transaction);
+                }
+                runtime.cleanupSessionResources();
+                cleanup.Deactivate();
+                require(destroyedChains == allocatedChains && injectedAllocationFailures == (limitedBudget ? 2u : 1u),
+                        "all allocation attempts release every acquired chain once");
+                hw.gpu.noErrors();
+                std::cout << "AUTO_ALLOCATION retry_capacity=" << capacity << " cleanup_chains=" << destroyedChains
+                          << '\n';
+                return;
+            }
             require(runtime.m_frameGenerationUnavailable && !runtime.m_frameGeneration &&
                         runtime.m_fgDesiredMultiplier.load() == 1 && !runtime.m_fgTransactionForFrame.ticket.token,
                     "failed optional allocation disables only FG without accepting GPU work");
@@ -776,6 +903,317 @@ namespace virtualdesktop_openxr {
             runtime.cleanupSessionResources();
             cleanup.Deactivate();
             hw.gpu.noErrors();
+        }
+        static void checkAutoTransitionWaiters(OpenXrRuntime& runtime, BackendState& state, bool fault) {
+            std::array<wil::unique_handle, 3> entryEvents;
+            std::array<HANDLE, 3> entered{}, finished{};
+            std::array<std::exception_ptr, 3> outcomes;
+            std::array<std::thread, 3> waiters;
+            bool sourceFrameLockRestored{};
+            std::thread shutdown;
+            std::exception_ptr shutdownError;
+            auto join = MakeScopeGuard([&] {
+                // Rescue parked test threads after a failed assertion so a
+                // missed production notification fails the subprocess cleanly.
+                if (std::any_of(waiters.begin(), waiters.end(), [](const auto& waiter) { return waiter.joinable(); })) {
+                    std::lock_guard lock(runtime.m_asyncSubmissionMutex);
+                    runtime.m_terminateAsyncThread = true;
+                    runtime.m_asyncSubmissionCondVar.notify_all();
+                }
+                state.release();
+                for (auto& waiter : waiters)
+                    if (waiter.joinable())
+                        waiter.join();
+                if (shutdown.joinable())
+                    shutdown.join();
+            });
+
+            for (unsigned i = 0; i < waiters.size(); ++i) {
+                entryEvents[i].reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+                require(bool(entryEvents[i]), "transition waiter entry event");
+                entered[i] = entryEvents[i].get();
+                waiters[i] = std::thread([&, i] {
+                    WaitEntryObserver::entryEvent = entered[i];
+                    try {
+                        if (i < 2) {
+                            runtime.waitForFrameGenerationCapacity();
+                        } else {
+                            std::unique_lock<std::mutex> frameLock(runtime.m_frameMutex);
+                            auto observeFrameLock =
+                                MakeScopeGuard([&] { sourceFrameLockRestored = frameLock.owns_lock(); });
+                            runtime.waitForFrameGenerationSourceOwnership(frameLock);
+                        }
+                    } catch (...) {
+                        outcomes[i] = std::current_exception();
+                    }
+                });
+                finished[i] = waiters[i].native_handle();
+            }
+            require(WaitForMultipleObjects(DWORD(entered.size()), entered.data(), TRUE, 2000) == WAIT_OBJECT_0,
+                    "all three production callers reached the condition wait");
+            {
+                // Each wait signal precedes the atomic unlock-and-park.
+                // Taking the runtime mutex proves the last caller released it.
+                std::lock_guard lock(runtime.m_asyncSubmissionMutex);
+                require(!runtime.m_asyncSubmissionReady && runtime.m_layersForAsyncSubmission.size() == 1 &&
+                            runtime.m_fgReservationForSubmission.autoMode == 2 && !runtime.m_asyncSubmissionError &&
+                            !runtime.m_terminateAsyncThread,
+                        "upshift packet stays pending while all callers are parked");
+            }
+            {
+                std::unique_lock frameLock(runtime.m_frameMutex, std::try_to_lock);
+                require(frameLock.owns_lock(), "source-ownership wait releases the frame mutex while parked");
+            }
+            if (fault) {
+                state.release();
+            } else {
+                shutdown = std::thread([&] {
+                    try {
+                        runtime.cleanupSessionResources();
+                    } catch (...) {
+                        shutdownError = std::current_exception();
+                    }
+                });
+            }
+            require(WaitForMultipleObjects(DWORD(finished.size()), finished.data(), TRUE, 2000) == WAIT_OBJECT_0,
+                    "production fault or shutdown must release every parked caller");
+            for (auto& waiter : waiters)
+                waiter.join();
+            require(sourceFrameLockRestored, "source-ownership wait restores the frame lock before reporting failure");
+            const auto message = [](const std::exception_ptr& outcome) {
+                require(bool(outcome), "parked caller must exit with an error");
+                try {
+                    std::rethrow_exception(outcome);
+                } catch (const std::exception& e) {
+                    return std::string(e.what());
+                }
+            };
+            if (fault) {
+                runtime.m_asyncSubmissionThread.join();
+                require(runtime.m_asyncSubmissionError && state.faultCalls == 1 &&
+                            state.begunIds == std::vector<long long>({0, 1, 2}) &&
+                            runtime.m_fgReservationForSubmission.nativeId == 2 &&
+                            runtime.m_fgReservationForSubmission.autoMode == 2 &&
+                            runtime.m_layersForAsyncSubmission.size() == 1 &&
+                            runtime.m_layersForAsyncSubmission[0].Quad.Viewport.Pos.x == 103,
+                        "Begin fault keeps the pending packet and never reaches End for its ID");
+                const auto workerError = message(runtime.m_asyncSubmissionError);
+                require(workerError.find(fmt::format("[{}]", int(ovrError_DisplayLost))) != std::string::npos,
+                        "worker records the injected native display-loss result");
+                for (const auto& outcome : outcomes)
+                    require(message(outcome) == workerError, "all callers receive the original Begin fault");
+            } else {
+                // Shutdown woke all callers while native Wait was still held.
+                state.release();
+                shutdown.join();
+                require(!shutdownError && !runtime.m_asyncSubmissionError && state.faultCalls == 0 &&
+                            state.begunIds == std::vector<long long>({0, 1}) &&
+                            runtime.m_layersForAsyncSubmission.empty(),
+                        "shutdown retires the pending packet without opening or ending the waited ID");
+                for (unsigned i = 0; i < outcomes.size(); ++i) {
+                    const auto expected = i < 2 ? "Frame-generation submission is stopping"
+                                                : "Frame-generation source ownership is stopping";
+                    require(message(outcomes[i]).find(expected) != std::string::npos,
+                            "waiter receives the stopping error from its own admission helper");
+                }
+            }
+            require(state.waitedIds == std::vector<long long>({0, 1, 2}) && state.frames.size() == 2 &&
+                        state.frames[0].id == 0 && state.frames[1].id == 1,
+                    "a blocked upshift leaves exactly the two already completed native Ends");
+            std::cout << "AUTO_TRANSITION_WAKE_ALL trigger=" << (fault ? "fault" : "shutdown")
+                      << " parked_capacity=2 parked_source=1 ended=2\n";
+        }
+
+        static void autoNativeTiming(const wchar_t* backend, const std::wstring& scenario) {
+            OpenXrRuntime runtime;
+            BackendState state;
+            BackendHooks hooks(backend, state);
+            RuntimeInputRegression::seed(runtime);
+            runtime.m_frameGenerationMode = 4;
+            runtime.m_autoFgEnabled = true;
+            runtime.m_autoFgNextMode = 3;
+            // Hold the measurement clock after bootstrap so this scheduling fixture
+            // can inject the governor requests independently of CPU timing.
+            CapacityClockHook frozenClock(true);
+            const bool wakeOnFault = scenario == L"auto-native-timing-wake-all-fault";
+            const bool wakeOnShutdown = scenario == L"auto-native-timing-wake-all-stop";
+            const bool fail = scenario == L"auto-native-timing-failure" || wakeOnFault;
+            const bool pendingStop = scenario == L"auto-native-timing-stop";
+            const bool checkCapacity = scenario == L"auto-native-timing-capacity";
+            std::optional<WaitEntryObserver> observeEntry;
+            if (wakeOnFault || wakeOnShutdown || checkCapacity)
+                observeEntry.emplace();
+            wil::unique_handle beginEntered, beginRelease;
+            if (fail) {
+                state.fault = Fault::Begin;
+                state.faultFrameId = 2;
+            }
+            if (pendingStop) {
+                state.observePhase = [&](char phase, long long id) {
+                    if (phase == 'B' && id == 2) {
+                        std::lock_guard lock(runtime.m_asyncSubmissionMutex);
+                        runtime.m_terminateAsyncThread = true;
+                        runtime.m_asyncSubmissionCondVar.notify_all();
+                    }
+                    return ovrSuccess;
+                };
+            }
+            if (checkCapacity) {
+                beginEntered.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+                beginRelease.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+                require(beginEntered && beginRelease, "native Begin gate events");
+                state.observePhase = [&](char phase, long long id) -> ovrResult {
+                    if (phase != 'B' || id != 2)
+                        return ovrSuccess;
+                    SetEvent(beginEntered.get());
+                    if (WaitForSingleObject(beginRelease.get(), 5000) != WAIT_OBJECT_0)
+                        return ovrError_RuntimeException;
+                    return ovrSuccess;
+                };
+            }
+            state.observeWait = [&](long long id) {
+                if (id == 2) {
+                    std::lock_guard lock(state.mutex);
+                    state.releaseWait = false;
+                }
+            };
+            auto stop = MakeScopeGuard([&] {
+                if (checkCapacity)
+                    SetEvent(beginRelease.get());
+                RuntimeInputRegression::stop(runtime, state);
+            });
+            RuntimeInputRegression::start(runtime);
+            state.release();
+            const auto publish = [&](unsigned id, unsigned mode, bool admitted = false) {
+                if (!admitted)
+                    runtime.waitForFrameGenerationCapacity();
+                std::lock_guard lock(runtime.m_asyncSubmissionMutex);
+                require(runtime.m_layersForAsyncSubmission.empty(), "ordinary publication owns the empty mailbox");
+                const auto period = int64_t(10000000);
+                auto& reservation = runtime.m_fgReservationForSubmission;
+                reservation = runtime.m_frameGenerationCadence.reserve(0, (id + 1) * period, period, 1, id);
+                reservation.autoMode = mode;
+                auto& layer = runtime.m_layersForAsyncSubmission.emplace_back().Quad;
+                layer.Header.Type = ovrLayerType_Quad;
+                layer.Viewport.Pos.x = int(id + 101);
+                runtime.m_asyncNextFrameId = id + 1;
+                runtime.m_asyncSubmissionReady = false;
+                runtime.m_asyncSubmissionCondVar.notify_all();
+            };
+            publish(0, 3);
+            require(state.waitFor([&] { return state.frames.size() == 1; }), "Auto bootstrap group ends");
+            runtime.waitForAsyncSubmissionIdle();
+            runtime.m_autoFgNextMode = 1;
+            publish(1, 1);
+            require(state.waitFor([&] { return state.waitCalls == 3 && state.frames.size() == 2; }),
+                    "Auto native starts next SDK timing wait before the next app packet");
+            // An immutable one-slot upshift may arrive while the native timing call is in flight.
+            runtime.m_autoFgNextMode = 2;
+            if (wakeOnFault || wakeOnShutdown) {
+                publish(2, 2, true);
+                checkAutoTransitionWaiters(runtime, state, wakeOnFault);
+                return;
+            }
+            if (checkCapacity) {
+                wil::unique_handle entered(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+                require(bool(entered), "capacity wait entry event");
+                std::promise<void> done;
+                auto finished = done.get_future();
+                std::thread producer([&] {
+                    WaitEntryObserver::entryEvent = entered.get();
+                    try {
+                        publish(2, 2);
+                        done.set_value();
+                    } catch (...) {
+                        done.set_exception(std::current_exception());
+                    }
+                });
+                auto join = MakeScopeGuard([&] {
+                    if (producer.joinable()) {
+                        {
+                            std::lock_guard lock(runtime.m_asyncSubmissionMutex);
+                            runtime.m_terminateAsyncThread = true;
+                            runtime.m_asyncSubmissionCondVar.notify_all();
+                        }
+                        SetEvent(beginRelease.get());
+                        state.release();
+                        producer.join();
+                    }
+                });
+                require(WaitForSingleObject(entered.get(), 2000) == WAIT_OBJECT_0,
+                        "producer entered the capacity condition wait during native Wait");
+                {
+                    std::lock_guard lock(runtime.m_asyncSubmissionMutex);
+                    require(!runtime.m_asyncSubmissionReady && runtime.m_layersForAsyncSubmission.empty(),
+                            "native capacity withholds a fast producer until its physical Begin");
+                }
+                {
+                    std::lock_guard lock(state.mutex);
+                    require(state.frames.size() == 2, "pending native Wait has not ended its physical ID");
+                }
+                state.release();
+                require(WaitForSingleObject(beginEntered.get(), 2000) == WAIT_OBJECT_0,
+                        "native Wait returned and the physical Begin is in progress");
+                {
+                    std::lock_guard lock(runtime.m_asyncSubmissionMutex);
+                    require(!runtime.m_asyncSubmissionReady && runtime.m_layersForAsyncSubmission.empty() &&
+                                finished.wait_for(0ms) == std::future_status::timeout,
+                            "native capacity stays closed until physical Begin completes");
+                }
+                SetEvent(beginRelease.get());
+                require(finished.wait_for(2s) == std::future_status::ready,
+                        "native Begin wakes a blocked producer without a second packet");
+                finished.get();
+                producer.join();
+            } else {
+                // Exercise a packet whose producer already passed admission before
+                // the worker checked its mailbox, including failure and shutdown.
+                publish(2, 2, true);
+                state.release();
+            }
+            if (fail || pendingStop) {
+                require(state.waitFor([&] { return state.beginCalls == 3; }), "SDK received the pending ID's Begin");
+                runtime.m_asyncSubmissionThread.join();
+                require(bool(runtime.m_asyncSubmissionError) == fail && state.faultCalls == unsigned(fail) &&
+                            state.waitedIds == std::vector<long long>({0, 1, 2}) && state.waitedIds == state.begunIds &&
+                            !runtime.m_fgFailedTransaction.ticket.token && runtime.m_fgFailedLayers.empty(),
+                        "native pre-Begin failure retains no prior FG ticket or layers");
+                require(runtime.m_fgReservationForSubmission.nativeId == 2 &&
+                            runtime.m_layersForAsyncSubmission.size() == 1 &&
+                            runtime.m_layersForAsyncSubmission[0].Quad.Viewport.Pos.x == 103 &&
+                            state.frames.size() == (fail ? 2u : 3u),
+                        "worker leaves the incoming reservation and its exact layer with the mailbox on exit");
+                if (pendingStop)
+                    require(state.frames.back().id == 2 && state.frames.back().layerCount == 1 &&
+                                state.frames.back().layers[0].Type == ovrLayerType_Disabled &&
+                                !state.frames.back().hasViewScale,
+                            "stopping during native Begin closes only the open ID with disabled End");
+                std::cout << "AUTO_NATIVE_EXIT begin_failure=" << fail << " pending_stop=" << pendingStop
+                          << " pending_id=2 prior_token=0 ends=" << state.frames.size() << '\n';
+                return;
+            }
+            require(state.waitFor([&] { return state.frames.size() == 3; }), "prepublished upshift frame reaches End");
+            runtime.waitForAsyncSubmissionIdle();
+            require(!state.waitFor([&] { return state.waitCalls > 3; }, 50ms),
+                    "the synthetic-mode reservation retains packet-first scheduling");
+            runtime.m_autoFgNextMode = 1;
+            publish(3, 1);
+            require(state.waitFor([&] { return state.beginCalls == 5 && state.frames.size() == 4; }),
+                    "steady Auto native begins the next ID before publication");
+            RuntimeInputRegression::stop(runtime, state);
+            stop.Deactivate();
+            const std::vector<long long> ids{0, 1, 2, 3, 4};
+            require(!runtime.m_asyncSubmissionError && state.waitedIds == ids && state.begunIds == ids &&
+                        state.frames.size() == ids.size(),
+                    "each pre-begun native ID has one Wait, Begin and End");
+            for (unsigned i = 0; i < 4; ++i)
+                require(state.frames[i].id == i && state.frames[i].quadOrder == std::vector<int>{int(i + 101)},
+                        "an already-published packet presents its own original layer exactly once");
+            const auto& closing = state.frames.back();
+            require(closing.id == 4 && closing.layerCount == 1 && closing.layers[0].Type == ovrLayerType_Disabled &&
+                        !closing.hasViewScale,
+                    "stop closes the unclaimed open SDK cycle with one disabled End");
+            std::cout << "AUTO_NATIVE_TIMING ordinary=4 early_wait=1 pending_upshift=1 disabled_close=1\n";
         }
         static void startup(const wchar_t* backend, const std::wstring& scenario) {
             OpenXrRuntime runtime;
@@ -909,6 +1347,8 @@ namespace virtualdesktop_openxr {
                                            height,
                                            multiplier,
                                            DXGI_FORMAT_R8G8B8A8_UNORM};
+            const bool autoNative = scenario == L"history-auto-native";
+            init.variableCadence = runtime.m_autoFgEnabled = autoNative;
             success(runtime.m_frameGeneration->initialize(init), "initialize finalized-color history control");
             auto cleanup = MakeScopeGuard([&] { runtime.cleanupSessionResources(); });
             runtime.m_precompositor.dlssnrSettings.enabled = true;
@@ -940,15 +1380,17 @@ namespace virtualdesktop_openxr {
             uint64_t epoch = 1;
             uint64_t lastCapturedSerial{};
             OwnedFrameTransaction held;
-            const auto capture = [&](unsigned frame, bool expectedPrime, bool hold = false) {
+            const auto capture = [&](unsigned frame, bool expectedPrime, bool hold = false, unsigned slots = 0) {
+                slots = slots ? slots : multiplier;
                 runtime.m_frameBegun = frame;
                 end.displayTime = 1000000000 + frame * multiplier * period;
                 runtime.m_fgBegunReservation =
                     runtime.m_frameGenerationCadence.reserve(end.displayTime - multiplier * period,
-                                                             end.displayTime - (multiplier - 1) * period,
+                                                             end.displayTime - (slots - 1) * period,
                                                              period,
-                                                             multiplier,
+                                                             slots,
                                                              frame * multiplier);
+                runtime.m_fgBegunReservation.autoMode = autoNative ? 2u : 0u;
                 runtime.m_fgBegunReservation.historyEpoch = epoch;
                 const auto pixels = scene(frame * 8);
                 runtime.m_precompositor.finalColour[0] = runtime.m_precompositor.finalColour[1] = hw.texture(&pixels);
@@ -971,6 +1413,46 @@ namespace virtualdesktop_openxr {
                 lastCapturedSerial = frame;
             };
             capture(1, true);
+            if (autoNative) {
+                capture(2, false, true, 2);
+                const auto token = held.ticket.token;
+                require(held.nrEnabled && held.ticket.role_mask == 1, "2x pair owns the NR-finalized source");
+                const auto native = [&] {
+                    ++runtime.m_frameBegun;
+                    end.displayTime += period;
+                    runtime.m_fgBegunReservation =
+                        runtime.m_frameGenerationCadence.reserve(0, end.displayTime, period, 1, runtime.m_frameBegun);
+                    runtime.m_fgBegunReservation.autoMode = 1;
+                    runtime.m_fgBegunReservation.historyEpoch = epoch;
+                    OpenXrRuntime::FrameGenerationSourceLedger early;
+                    require(runtime.prepareEarlyFrameGeneration(end, early) == S_FALSE &&
+                                !runtime.prepareFrameGeneration(end) && !runtime.m_fgTransactionForFrame.ticket.token,
+                            "Auto native bypasses both early flow and capture on an eligible stereo projection");
+                    VDXRFG_StatisticsV1 stats{};
+                    success(runtime.m_frameGeneration->getStatistics(stats), "native statistics");
+                    require(stats.captures == 2 && stats.synthetic_frames == 1 && !runtime.m_fgPreviousCapturedTime &&
+                                runtime.m_precompositor.dlssnrSettings.enabled &&
+                                runtime.m_precompositor.finalColour[0] && runtime.m_precompositor.finalColour[1] &&
+                                runtime.m_liveProducer.route == live_status::Route::off && held.ticket.token == token &&
+                                runtime.m_frameGeneration->ready(held),
+                            "native bypass leaves the old pair live, NR enabled and module counters unchanged");
+                };
+                native();
+                native();
+                hw.retire(*runtime.m_frameGeneration, held);
+                capture(5, true, false, 1);
+                capture(6, false, false, 2);
+                VDXRFG_StatisticsV1 stats{};
+                success(runtime.m_frameGeneration->getStatistics(stats), "resumed statistics");
+                require(stats.captures == 4 && stats.pairs == 2 && stats.synthetic_frames == 2,
+                        "return to 2x primes once and restores the exact pair cadence");
+                std::cout << "NATIVE_BYPASS native_groups=2 old_pair_retained=1 native_captures=0 "
+                             "resumed_prime=1 resumed_pairs=1 nr_finalized=1\n";
+                runtime.cleanupSessionResources();
+                cleanup.Deactivate();
+                hw.gpu.noErrors();
+                return;
+            }
             if (scenario == L"history-pipelined") {
                 // The next Wait observes recentering before this frame's End.
                 runtime.m_recenterTime = end.displayTime + 1;
@@ -1474,7 +1956,17 @@ namespace virtualdesktop_openxr {
             BackendHooks hooks(backend, state);
             CommitHook commits;
             const bool delayedRetirement = scenario == L"shared-retire";
-            const bool pipeline = scenario == L"shared-ring" || scenario == L"shared-ring-one" || delayedRetirement;
+            const bool changing = scenario == L"shared-variable";
+            const bool pipeline =
+                changing || scenario == L"shared-ring" || scenario == L"shared-ring-one" || delayedRetirement;
+            require(!changing || multiplier >= 3, "variable groups require capacity for 3x");
+            const auto groupSlots = [&](unsigned group) {
+                if (!changing || group <= 1)
+                    return multiplier;
+                if (multiplier == 4)
+                    return group == 2 ? 3u : group == 3 ? 4u : 2u;
+                return group == 3 ? 3u : 2u;
+            };
             const bool waitQuery = scenario.rfind(L"query-wait-", 0) == 0;
             const bool beginScenario = scenario.rfind(L"begin-", 0) == 0;
             const bool preBegin = scenario.rfind(L"prebegin-", 0) == 0;
@@ -1500,6 +1992,7 @@ namespace virtualdesktop_openxr {
                                            height,
                                            multiplier,
                                            DXGI_FORMAT_R8G8B8A8_UNORM};
+            init.variableCadence = changing;
             success(runtime.m_frameGeneration->initialize(init), "initialize presenter GPU module");
             RetirementHook retirements(module, delayedRetirement);
             CopyReadyQueryProbe readyQueries(
@@ -1643,6 +2136,10 @@ namespace virtualdesktop_openxr {
             int64_t previous{};
             std::vector<unsigned> ticketBanks;
             const unsigned groups = delayedRetirement ? 3 : pipeline ? 5 : 2;
+            // These two cases expire all targets before the second packet is
+            // published. At 4x the closed-cycle policy omits S1/S2/S3 and
+            // opens only B, retaining its original native ID.
+            const bool expiredFour = multiplier == 4 && (scenario == L"late" || scenario == L"capacity-late");
             for (unsigned group = 0; group < groups; ++group) {
                 runtime.waitForAsyncSubmissionIdle();
                 const auto reservation = pipeline && group ? queuedReservation
@@ -1710,7 +2207,7 @@ namespace virtualdesktop_openxr {
                     std::cout << "SHARED_GROUP group=" << group << " bank=" << activeBank << '\n';
                 if (pipeline && group + 1 < groups) {
                     std::lock_guard lock(gateMutex);
-                    gateId = group * multiplier + 1;
+                    gateId = reservation.nativeId + 1;
                     atGate = releaseGate = false;
                 }
                 if (failedPending) {
@@ -1796,17 +2293,55 @@ namespace virtualdesktop_openxr {
                     }
                     runtime.waitForFrameGenerationCapacity();
                     std::unique_lock contextLease(runtime.m_fgContextMutex);
-                    queuedReservation = cadence.reserve(first - period,
-                                                        first + (group + 1) * multiplier * period,
-                                                        period,
-                                                        multiplier,
-                                                        (group + 1) * multiplier);
+                    const auto nextId = reservation.nativeId + reservation.multiplier;
+                    queuedReservation =
+                        cadence.reserve(first - period, first + nextId * period, period, groupSlots(group + 1), nextId);
                     auto next = input;
                     next.serial = group + 2;
                     next.time = queuedReservation.currentTarget;
                     next.slots = cadence.plan(queuedReservation, input.time, true);
                     next.colour[0] = next.colour[1] = hw.texture((group + 1) % 2 ? &b : &a);
+                    ComPtr<ID3D11Fence> gate;
+                    ComPtr<ID3D12Fence> release;
+                    if (changing && group) {
+                        success(hw.device->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&gate)),
+                                "producer gate");
+                        wil::unique_handle shared;
+                        success(gate->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, shared.put()), "export gate");
+                        success(hw.gpu.device->OpenSharedHandle(shared.get(), IID_PPV_ARGS(&release)), "import gate");
+                        success(hw.context->Wait(gate.Get(), 1), "park new producer behind physical GPU fence");
+                    }
+                    auto releaseGateOnError = MakeScopeGuard([&] {
+                        if (release)
+                            release->Signal(1);
+                    });
+                    const auto captureStart = std::chrono::steady_clock::now();
                     success(runtime.m_frameGeneration->capture(next, queued), "overlapped next producer capture");
+                    if (release) {
+                        require(!runtime.m_frameGeneration->ready(queued) &&
+                                    runtime.m_frameGeneration->retire(queued) == VDXRFG_E_BUSY &&
+                                    runtime.m_frameGeneration->reset(0) == VDXRFG_E_BUSY &&
+                                    queued.ticket.previous_serial == group + 1 && !queued.ticket.prime,
+                                "new smaller/larger pair owns its pending work and preserves the old lineage");
+                        const auto captureUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                                   std::chrono::steady_clock::now() - captureStart)
+                                                   .count();
+                        const auto mask = next.slots.count == 4 ? 11u : next.slots.count == 3 ? 3u : 1u;
+                        require(queued.ticket.role_mask == mask && queued.slots.targets == next.slots.targets,
+                                "new ticket advertises only this group's requested roles and targets");
+                        for (unsigned i = 0; i + 1 < next.slots.count; ++i) {
+                            const auto fraction = double(i + 1) / next.slots.count;
+                            require(std::abs(queued.slots.fractions[i] - fraction) < 1e-6 &&
+                                        queued.slots.targets[i] == queuedReservation.firstTarget + i * period,
+                                    "every fraction and deadline belongs to the next group's original slots");
+                        }
+                        std::cout << "VARIABLE_GROUP previous_slots=" << reservation.multiplier
+                                  << " next_slots=" << queued.slots.count << " pending_token=" << queued.ticket.token
+                                  << " bank=" << queued.ticket.bank << " mask=" << queued.ticket.role_mask
+                                  << " gated_capture_and_checks_us=" << captureUs << '\n';
+                        success(release->Signal(1), "release physical producer fence");
+                    }
+                    releaseGateOnError.Deactivate();
                     hw.await(*runtime.m_frameGeneration, queued);
                     require(queued.ticket.bank != activeBank, "live active ticket forces the other module bank");
                     auto& nextReal = runtime.m_fgPresentationBanks[queued.ticket.bank][2];
@@ -1966,8 +2501,8 @@ namespace virtualdesktop_openxr {
                     hw.gpu.noErrors();
                     return;
                 }
-                const bool presented =
-                    state.waitFor([&] { return state.frames.size() == (group + 1) * multiplier; }, 10s);
+                const auto expectedEnds = reservation.nativeId + (expiredFour && group ? 1u : reservation.multiplier);
+                const bool presented = state.waitFor([&] { return state.frames.size() == expectedEnds; }, 10s);
                 if (preBegin && !presented) {
                     std::lock_guard failure(runtime.m_asyncSubmissionMutex);
                     if (runtime.m_asyncSubmissionError)
@@ -2020,30 +2555,49 @@ namespace virtualdesktop_openxr {
                 require(ticketBanks == (delayedRetirement ? std::vector<unsigned>({0, 1, 0})
                                                           : std::vector<unsigned>({0, 1, 0, 1, 0})),
                         "real groups alternate both live module ticket banks");
-                require(frames.size() == groups * multiplier, "every pipelined native slot reaches End");
+                unsigned firstId{};
+                unsigned expectedSynthetic{};
                 for (unsigned group = 0; group < groups; ++group) {
+                    const auto slots = groupSlots(group);
+                    if (group)
+                        expectedSynthetic += slots - 1;
                     const auto& real = group % 2 ? b : a;
-                    for (unsigned slot = 0; slot < multiplier; ++slot) {
-                        const auto position = group * multiplier + slot;
-                        const unsigned role = !group || slot == multiplier - 1 ? 2 : slot == 2 ? 3 : slot;
+                    require(chains.size() >= firstId + slots, "all expected native Ends are present");
+                    for (unsigned slot = 0; slot < slots; ++slot) {
+                        const auto position = firstId + slot;
+                        const unsigned role = !group || slot == slots - 1 ? 2 : slot == 2 ? 3 : slot;
                         const auto expectedChain = reinterpret_cast<ovrTextureSwapChain>(
                             uintptr_t(0x6000 + (role == 2 ? ticketBanks[group] * 4 : 0) + role));
-                        require(chains[position] == expectedChain && state.frames[position].id == position,
+                        require(chains[position] == expectedChain && state.frames[position].id == position &&
+                                    state.waitedIds.at(position) == position && state.begunIds.at(position) == position,
                                 "each bank uses the exact intended synthetic role and consecutive native ID");
                         require(role == 2 ? frames[position] == real : frames[position] != a && frames[position] != b,
                                 "current SDK ring image contains exact real pixels or an intermediate synthetic");
                         if (role != 2)
                             for (unsigned earlier = 0; earlier < slot; ++earlier)
-                                require(frames[position] != frames[group * multiplier + earlier],
+                                require(frames[position] != frames[firstId + earlier],
                                         "synthetic roles remain pixel-distinct after cross-bank ring reuse");
                     }
+                    firstId += slots;
+                }
+                require(frames.size() == firstId, "every pipelined native slot reaches End");
+                if (changing) {
+                    VDXRFG_StatisticsV1 stats{};
+                    success(runtime.m_frameGeneration->getStatistics(stats), "actual variable-context statistics");
+                    require(stats.captures == groups && stats.pairs == groups - 1 &&
+                                stats.synthetic_frames == expectedSynthetic,
+                            "DLL generated exactly the roles requested across every transition");
+                    std::cout << "VARIABLE_TOTAL native_ends=" << firstId << " captures=" << stats.captures
+                              << " pairs=" << stats.pairs << " synthetic=" << stats.synthetic_frames << '\n';
                 }
                 for (const auto& [chain, ring] : presentationRings)
-                    require(ring.commits >=
-                                (delayedRetirement && chain == reinterpret_cast<ovrTextureSwapChain>(uintptr_t(0x6006))
-                                     ? 1u
-                                     : 2u),
-                            "retained SDK chains advance and reuse their image rings");
+                    require(
+                        ring.commits >=
+                            ((delayedRetirement && chain == reinterpret_cast<ovrTextureSwapChain>(uintptr_t(0x6006))) ||
+                                     (changing && chain == reinterpret_cast<ovrTextureSwapChain>(uintptr_t(0x6003)))
+                                 ? 1u
+                                 : 2u),
+                        "retained SDK chains advance and reuse their image rings");
                 std::cout << "SHARED_PRESENTATION groups=" << groups << " delayed_retire_calls=" << retirementBusyCalls
                           << " ring_images=" << (scenario == L"shared-ring-one" ? 1 : 3)
                           << " native_slots=" << frames.size() << '\n';
@@ -2054,10 +2608,15 @@ namespace virtualdesktop_openxr {
             }
             {
                 std::lock_guard lock(state.mutex);
-                require(frames.size() == 2 * multiplier, "prime and pair use native slot counts");
+                const auto expectedEnds = multiplier + (expiredFour ? 1u : multiplier);
+                require(frames.size() == expectedEnds && state.frames.size() == expectedEnds &&
+                            state.waitedIds.size() == expectedEnds && state.begunIds.size() == expectedEnds,
+                        "every opened native slot has exactly one Wait, Begin and End");
                 for (unsigned i = 0; i < frames.size(); ++i) {
-                    require(state.frames[i].id == i && state.waitedIds[i] == i && state.begunIds[i] == i,
-                            "native Wait/Begin/End IDs are independent, consecutive and monotonic");
+                    const auto expectedId = expiredFour && i == multiplier ? 2 * multiplier - 1 : i;
+                    require(state.frames[i].id == expectedId && state.waitedIds[i] == expectedId &&
+                                state.begunIds[i] == expectedId,
+                            "native Wait/Begin/End IDs must match the original unexpired slots");
                     if (i < multiplier) {
                         require(frames[i] == a, "prime padding repeats exact real input");
                     }
@@ -2237,6 +2796,10 @@ int wmain(int argc, wchar_t** argv) {
             virtualdesktop_openxr::RuntimeFrameGenerationRegression::cleanupProducer(argv[1], argv[2]);
         } else if (scenario == L"status-snapshots") {
             virtualdesktop_openxr::RuntimeFrameGenerationRegression::statusSnapshots(argv[1]);
+        } else if (scenario.rfind(L"auto-native-timing", 0) == 0) {
+            virtualdesktop_openxr::RuntimeFrameGenerationRegression::autoNativeTiming(argv[1], scenario);
+            std::cout << "PASS: Auto FG native timing and caller wake-up\n";
+            return 0;
         } else if (scenario.rfind(L"startup-", 0) == 0) {
             virtualdesktop_openxr::RuntimeFrameGenerationRegression::startup(argv[1], scenario);
         } else if (scenario == L"live-miss" || scenario == L"live-pending-miss") {
@@ -2252,9 +2815,10 @@ int wmain(int argc, wchar_t** argv) {
         } else {
             require(scenario == L"prebegin-ontime" || scenario == L"prebegin-ready-late" ||
                         scenario == L"prebegin-expired" || scenario == L"normal" || scenario == L"ring-one" ||
-                        scenario == L"shared-ring" || scenario == L"shared-ring-one" || scenario == L"shared-retire" ||
-                        scenario == L"late" || scenario == L"capacity" || scenario == L"prepared-late" ||
-                        scenario == L"capacity-late" || scenario == L"copy-ready-query" || scenario == L"query-late" ||
+                        scenario == L"shared-variable" || scenario == L"shared-ring" ||
+                        scenario == L"shared-ring-one" || scenario == L"shared-retire" || scenario == L"late" ||
+                        scenario == L"capacity" || scenario == L"prepared-late" || scenario == L"capacity-late" ||
+                        scenario == L"copy-ready-query" || scenario == L"query-late" ||
                         scenario == L"query-wait-ready" || scenario == L"query-wait-busy-final" ||
                         scenario == L"query-wait-stale" || scenario == L"query-wait-late" ||
                         scenario == L"query-wait-slot-late" || scenario == L"query-wait-stop" ||

@@ -5,11 +5,18 @@
 #include "nr_input_toggle_regression.cpp"
 #undef VDXR_NR_HELPERS_ONLY
 #include "nr_fg_lookup_probe.h"
+#include "fg_auto_group_score.h"
 #include "../virtualdesktop-openxr/game_profiles.h"
+#include "../virtualdesktop-openxr/nr_model_weights.h"
 #include "../virtualdesktop-openxr/log.h"
 #include <fstream>
 #include <limits>
+#include <utility>
 #include "runtime_delivery_layers.h"
+
+namespace ngx {
+    extern virtualdesktop_openxr::NrWeights loadedWeights;
+}
 
 namespace {
     // Unit-simulated provider state only: no ETW session or registered provider.
@@ -202,11 +209,22 @@ namespace {
         inline static std::atomic<unsigned> opaqueResets{}, alphaResets{};
         inline static bool checkRuntimeTiming{};
         inline static std::atomic<unsigned> runtimeCreates{}, successfulRuntimeCreates{}, timingCapableNegotiations{},
-            tracedRuntimeCreates{}, gpuTimingCreates{};
+            tracedRuntimeCreates{}, gpuTimingCreates{}, routeMismatches{};
+        // Submit is synchronous with the producer. Inspect after End on the same thread.
+        struct GuideReceipt {
+            uint64_t serial, previousColour, previousGuide;
+            unsigned mask, roles;
+            bool prime;
+        };
+        inline static GuideReceipt last{};
+        const char* moduleName{"vdxr-frame-generation.dll"};
         HMODULE module{};
         bool attached{};
 
         static void observeRuntimeCreate(uint32_t flags) noexcept {
+            if (bool(flags & VDXRFG_CREATE_VARIABLE_CADENCE) != (requestedFrameGeneration == 5) ||
+                bool(flags & VDXRFG_CREATE_FIDELITYFX_FULL) != (requestedFrameGenerationBackend == 1))
+                ++routeMismatches;
             if (checkRuntimeTiming) {
                 ++runtimeCreates;
                 if (ScopedSyntheticRuntimeTrace::enabled())
@@ -226,8 +244,7 @@ namespace {
             observeRuntimeCreate(info ? info->base.flags : 0);
             const auto result = originalCreate(info, context);
             if (SUCCEEDED(result) && context && *context) {
-                if (checkRuntimeTiming)
-                    ++successfulRuntimeCreates;
+                ++successfulRuntimeCreates;
                 guideContext = info && info->guide_input ? *context : nullptr;
                 if (guideContext.load())
                     ++guideCreates;
@@ -256,6 +273,12 @@ namespace {
                 info->guide_serial == info->base.serial && info->guide_epoch &&
                 info->guide_encoding == VDXRFG_GUIDE_ENCODING_INVERSE_Z && ticket && ticket->token &&
                 ticket->current_serial == info->base.serial;
+            last = {info->base.serial,
+                    ticket->previous_serial,
+                    previousSerial.load(),
+                    info->guide_mask,
+                    ticket->role_mask,
+                    !!ticket->prime};
             if (valid) {
                 if (checkOpacity && contextOpaque.load() != expectedOpaque.load())
                     ++opacityMismatches;
@@ -319,7 +342,15 @@ namespace {
             return result;
         }
         explicit GuideApiSpy(const char* backend) {
-            const auto path = std::filesystem::absolute(backend) / L"vdxr-frame-generation.dll";
+            // Select the expected DLL from the fixture request, even before usable depth arrives.
+            const auto directory = std::filesystem::absolute(backend);
+            constexpr auto standard = "vdxr-frame-generation-standard.dll";
+            if (requestedFrameGeneration == 5)
+                moduleName = "vdxr-frame-generation-auto.dll";
+            else if (requestedFrameGenerationBackend == 0 && requestedFrameGenerationDepthMode.value_or(1) == 0 &&
+                     std::filesystem::is_regular_file(directory / standard))
+                moduleName = standard;
+            const auto path = directory / moduleName;
             module = LoadLibraryExW(
                 path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
             require(module != nullptr, "load selected private FG module for real V5 observation");
@@ -327,10 +358,9 @@ namespace {
             // Color-only runtime FG selects V4; V5 is negotiated only when
             // optional depth guidance is requested. Observe its real Create
             // without enabling guidance or changing the selected module.
-            if (checkRuntimeTiming) {
-                originalGetApi4 = reinterpret_cast<VDXRFG_GetApiV4Fn>(GetProcAddress(module, "VDXRFG_GetApiV4"));
+            originalGetApi4 = reinterpret_cast<VDXRFG_GetApiV4Fn>(GetProcAddress(module, "VDXRFG_GetApiV4"));
+            if (checkRuntimeTiming)
                 require(originalGetApi4 != nullptr, "timing regression requires the real module's V4 color API");
-            }
             // An older real module remains usable, but depth assertions below
             // must turn RED because it cannot receive V5 guides.
             if (!originalGetApi && !originalGetApi4)
@@ -364,15 +394,52 @@ namespace {
             if (module)
                 FreeLibrary(module);
         }
-        void verify(bool depthScenario) const {
+        static void verifyAutoGuide(unsigned frame, unsigned priorSubmits, unsigned priorPairs, bool waitAhead) {
+            if (frame >= 16 && frame < 20) {
+                require(submits == priorSubmits, "native submits no V5 work even with new depth in both eyes");
+                return;
+            }
+            if (frame < 10 && (!guideCreates || submits == priorSubmits))
+                return; // A guide context is first created when usable source depth becomes available.
+            require(submits == priorSubmits + 1 && last.serial == frame + 1,
+                    "the accepted V5 receipt belongs to this public input");
+            const auto mode = frame < 10 || frame >= 26 ? 3u : 2u;
+            require(last.roles == (last.prime  ? 0u
+                                   : mode == 3 ? 3u
+                                               : 1u),
+                    "V5 advertises only the synthetic outputs promised by this input");
+            require(last.mask == (frame == 28 ? 0u : 3u),
+                    "V5 clears guide fields when both public depth chains are absent");
+            if (frame == 20 || (waitAhead && frame == 21))
+                require(last.prime && !last.previousColour && !last.previousGuide,
+                        "resume primes fresh colour and guide history after native");
+            if (frame == (waitAhead ? 22u : 21u) || frame == 30)
+                require(!last.prime && last.previousColour == last.serial - 1 &&
+                            last.previousGuide == last.previousColour && compatiblePairs == priorPairs + 1,
+                        "only fresh consecutive V5 endpoints form a guided pair after recovery");
+            if (frame == 28 || frame == 29)
+                require(!last.prime && compatiblePairs == priorPairs && (frame != 29 || !last.previousGuide),
+                        "missing guide and first returning guide cannot pair with older depth");
+            if ((frame >= 20 && frame <= 22) || (frame >= 28 && frame <= 30))
+                std::cout << "AUTO_V5 frame=" << frame << " serial=" << last.serial
+                          << " previous_colour=" << last.previousColour << " previous_guide=" << last.previousGuide
+                          << " guide_mask=" << last.mask << " roles=" << last.roles << " prime=" << last.prime << '\n';
+        }
+        void verify(bool depthScenario, bool autoDepth = false) const {
+            // Preloading the expected DLL alone cannot prove the runtime called its V4 or V5 Create.
+            std::cout << "FG_ROUTE expected=" << moduleName << " created=" << successfulRuntimeCreates
+                      << " mismatches=" << routeMismatches << '\n';
+            require((successfulRuntimeCreates.load() != 0) == (requestedFrameGeneration != 0) && !routeMismatches,
+                    "only enabled FG creates a context in the expected module with the requested cadence and backend");
             std::cout << "V5_GUIDE_CALLS negotiated=" << negotiations << " creates=" << guideCreates
                       << " submits=" << submits << " valid=" << validGuides << " compatible=" << compatiblePairs
                       << " invalid=" << invalidGuides << '\n';
-            if (depthScenario) {
+            if (depthScenario || autoDepth) {
                 require(negotiations && guideCreates,
                         "public depth path must actually create the real V5 module with nonnull guide input");
-                require(validGuides >= 64 && compatiblePairs >= 64 && !invalidGuides,
-                        "public depth path must forward at least64 valid guides and consecutive compatible V5 pairs");
+                const unsigned minimum = autoDepth ? 16 : 64;
+                require(validGuides >= minimum && compatiblePairs >= minimum && !invalidGuides,
+                        "public depth path forwards valid guides and consecutive compatible V5 pairs");
                 if (checkOpacity)
                     require(
                         guideCreates == 1 && opaqueCreates == 1 && !blendedCreates && !opaqueResets && !alphaResets &&
@@ -404,19 +471,41 @@ namespace {
         GuideApiSpy& operator=(const GuideApiSpy&) = delete;
     };
 
+    // Redirect only this test executable's profile lookup. A process-wide HKLM
+    // override also hides the graphics driver registry from D3D and NGX.
+    std::wstring profileSource, profileTarget;
+    decltype(&RegOpenKeyExW) openProfileKey = RegOpenKeyExW;
+    LSTATUS WINAPI profileLookup(HKEY root, LPCWSTR path, DWORD flags, REGSAM access, PHKEY result) {
+        if (root == HKEY_LOCAL_MACHINE && path && _wcsicmp(profileSource.c_str(), path) == 0)
+            return openProfileKey(HKEY_CURRENT_USER, profileTarget.c_str(), flags, access, result);
+        return openProfileKey(root, path, flags, access, result);
+    }
+    bool mapFixtureProfile(bool attach) {
+        if (DetourTransactionBegin() != NO_ERROR)
+            return false;
+        auto change = attach ? DetourAttach : DetourDetach;
+        if (DetourUpdateThread(GetCurrentThread()) != NO_ERROR ||
+            change(reinterpret_cast<PVOID*>(&openProfileKey), profileLookup) != NO_ERROR) {
+            DetourTransactionAbort();
+            return false;
+        }
+        return DetourTransactionCommit() == NO_ERROR;
+    }
+
     struct FixtureGameProfile {
         std::wstring key;
-        FixtureGameProfile() {
+        explicit FixtureGameProfile(bool frameGenerationOverride, const char* nrWeights) {
             const auto& executable = vdxr_profiles::currentExecutable();
-            key = xr::utf8_to_wide(virtualdesktop_openxr::RegPrefix) + L"\\Profiles\\" +
-                  vdxr_profiles::profileId(executable);
+            profileSource = xr::utf8_to_wide(virtualdesktop_openxr::RegPrefix) + L"\\Profiles\\" +
+                            vdxr_profiles::profileId(executable);
+            key = profileTarget = L"Software\\VDXRRegression-" + std::to_wstring(GetCurrentProcessId());
             HKEY opened{};
             DWORD disposition{};
-            require(RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+            require(RegCreateKeyExW(HKEY_CURRENT_USER,
                                     key.c_str(),
                                     0,
                                     nullptr,
-                                    0,
+                                    REG_OPTION_VOLATILE,
                                     KEY_SET_VALUE | KEY_WOW64_64KEY,
                                     nullptr,
                                     &opened,
@@ -434,29 +523,53 @@ namespace {
                                        reinterpret_cast<const BYTE*>(executable.c_str()),
                                        static_cast<DWORD>((executable.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS,
                         "write fixture identity");
-                const DWORD multiplier = 4;
-                require(RegSetValueExW(opened,
-                                       L"FrameGenerationMode",
-                                       0,
-                                       REG_DWORD,
-                                       reinterpret_cast<const BYTE*>(&multiplier),
-                                       sizeof(multiplier)) == ERROR_SUCCESS,
-                        "write fixture frame-generation override");
+                if (frameGenerationOverride) {
+                    const DWORD multiplier = 4;
+                    require(RegSetValueExW(opened,
+                                           L"FrameGenerationMode",
+                                           0,
+                                           REG_DWORD,
+                                           reinterpret_cast<const BYTE*>(&multiplier),
+                                           sizeof(multiplier)) == ERROR_SUCCESS,
+                            "write fixture frame-generation override");
+                }
+                if (nrWeights) {
+                    require(nrWeights[0] >= '0' && nrWeights[0] <= '3' && nrWeights[1] == '\0',
+                            "known NR weights test override");
+                    const DWORD mode = nrWeights[0] - '0';
+                    require(RegSetValueExW(opened,
+                                           L"DLSSNR_Weights",
+                                           0,
+                                           REG_DWORD,
+                                           reinterpret_cast<const BYTE*>(&mode),
+                                           sizeof(mode)) == ERROR_SUCCESS,
+                            "write fixture NR weights override");
+                }
             } catch (...) {
                 RegCloseKey(opened);
-                RegDeleteKeyExW(HKEY_LOCAL_MACHINE, key.c_str(), KEY_WOW64_64KEY, 0);
+                RegDeleteKeyExW(HKEY_CURRENT_USER, key.c_str(), KEY_WOW64_64KEY, 0);
                 throw;
             }
             RegCloseKey(opened);
         }
+        void saveWeights(DWORD mode) {
+            HKEY opened{};
+            require(RegOpenKeyExW(HKEY_CURRENT_USER, key.c_str(), 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &opened) ==
+                        ERROR_SUCCESS,
+                    "open fixture profile for a post-startup edit");
+            const auto status = RegSetValueExW(
+                opened, L"DLSSNR_Weights", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&mode), sizeof(mode));
+            RegCloseKey(opened);
+            require(status == ERROR_SUCCESS, "edit fixture weights after session creation");
+        }
         void remove() {
-            const auto status = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, key.c_str(), KEY_WOW64_64KEY, 0);
+            const auto status = RegDeleteKeyExW(HKEY_CURRENT_USER, key.c_str(), KEY_WOW64_64KEY, 0);
             require(status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND, "remove fixture executable profile");
             key.clear();
         }
         ~FixtureGameProfile() {
             if (!key.empty())
-                RegDeleteKeyExW(HKEY_LOCAL_MACHINE, key.c_str(), KEY_WOW64_64KEY, 0);
+                RegDeleteKeyExW(HKEY_CURRENT_USER, key.c_str(), KEY_WOW64_64KEY, 0);
         }
     };
 
@@ -678,11 +791,31 @@ namespace {
     bool clockWarmed{};
     unsigned nativeRate = 120;
     bool predictionJitter{};
+    HANDLE transitionWaitTimer{};
+    long long delayedWaitId{-1};
+    // A late Wait or cold spatial reconfiguration can expire a closed cycle.
+    // Preserve the sparse IDs so Begin and End still have to pair exactly.
+    bool coldSpatialFour{};
+    bool auditDepthRecovery{};
+    bool trackSparseIds() {
+        return coldSpatialFour || auditDepthRecovery || delayedWaitId >= 0;
+    }
+    std::vector<long long> observedWaits;
+    std::map<uint64_t, double> skippedAt;
+    double lateWaitSeconds{};
     uint64_t nextWaitId{};
 #ifdef VDXR_4X_CAPTURE_REGRESSION
     std::atomic<long long> phaseStretchFirstId{std::numeric_limits<long long>::max()};
 #endif
+    thread_local long long lastPredictedNativeId{};
+    // Only the public Wait thread is armed. The worker also calls this SDK function.
+    thread_local std::function<void()> publishAtPrediction;
     double OVR_CDECL stablePrediction(ovrSession, long long id) {
+        lastPredictedNativeId = id;
+        if (publishAtPrediction) {
+            publishAtPrediction();
+            publishAtPrediction = {};
+        }
         return clockBase.load() + id / static_cast<double>(nativeRate) + (predictionJitter ? id * .000005 : 0.)
 #ifdef VDXR_4X_CAPTURE_REGRESSION
                + (id >= phaseStretchFirstId.load() ? .012 : 0.)
@@ -697,7 +830,18 @@ namespace {
     ovrResult OVR_CDECL scheduledNativeWait(ovrSession session, long long id) {
         {
             std::unique_lock lock(clockMutex);
-            require(id >= 0 && static_cast<uint64_t>(id) == nextWaitId++, "scheduled native Wait IDs advance once");
+            require(id >= 0 && static_cast<uint64_t>(id) >= nextWaitId, "Wait IDs must increase");
+            if (trackSparseIds())
+                observedWaits.push_back(id);
+            if (static_cast<uint64_t>(id) != nextWaitId) {
+                require((coldSpatialFour || auditDepthRecovery ||
+                         (delayedWaitId >= 0 && nextWaitId > static_cast<uint64_t>(delayedWaitId))) &&
+                            static_cast<uint64_t>(id) - nextWaitId <= 3,
+                        "only a late group can skip unopened synthetic slots");
+                while (nextWaitId < static_cast<uint64_t>(id))
+                    skippedAt.emplace(nextWaitId++, ovr_GetTimeInSeconds());
+            }
+            ++nextWaitId;
             if (id >= 2) {
                 require(clockChanged.wait_for(lock, 5s, [] { return clockWarmed; }),
                         "warmup epoch released within bound");
@@ -707,14 +851,48 @@ namespace {
         // OVRNull internally paces at72Hz. A120Hz prediction paired with that
         // Wait is an invalid test clock. Use one real-time120Hz epoch with a
         // 2ms render lead; GPU/Begin/Commit/End remain their real implementations.
-        while (target - ovr_GetTimeInSeconds() > .002) {
-            std::this_thread::sleep_for(std::chrono::duration<double>(target - ovr_GetTimeInSeconds() - .002));
+        const auto entered = ovr_GetTimeInSeconds();
+        const auto wakeTarget = id == delayedWaitId ? target + lateWaitSeconds : target - .002;
+        for (;;) {
+            const auto secondsUntilWake = wakeTarget - ovr_GetTimeInSeconds();
+            if (secondsUntilWake <= 0)
+                break;
+            if (!transitionWaitTimer) {
+                std::this_thread::sleep_for(std::chrono::duration<double>(secondsUntilWake));
+                continue;
+            }
+            LARGE_INTEGER due{};
+            due.QuadPart = -std::max<LONGLONG>(1, static_cast<LONGLONG>(secondsUntilWake * 10000000.));
+            if (!SetWaitableTimerEx(transitionWaitTimer, &due, 0, nullptr, nullptr, nullptr, 0) ||
+                WaitForSingleObject(transitionWaitTimer, 5000) != WAIT_OBJECT_0) {
+                std::_Exit(3);
+            }
+        }
+        if (id == delayedWaitId) {
+            std::cout << "INJECTED_LATE_WAIT " << id << ' ' << (ovr_GetTimeInSeconds() - target) * 1000 << "ms\n";
+        }
+        if (transitionWaitTimer) {
+            std::cout << "precise native wait=" << id << " enterLead=" << (target - entered) * 1000 << "ms\n";
         }
         std::cout << "scheduled native wait=" << id << " lead=" << (target - ovr_GetTimeInSeconds()) * 1000 << "ms\n";
         return ovrSuccess;
     }
+    decltype(&ovr_BeginFrame) originalNativeBegin{};
+    uint64_t verifiedBegins{};
+    ovrResult OVR_CDECL observedNativeBegin(ovrSession session, long long id) {
+        const auto result = originalNativeBegin(session, id);
+        std::lock_guard lock(clockMutex);
+        require(OVR_SUCCESS(result) && id >= 0 &&
+                    (trackSparseIds() ? verifiedBegins < observedWaits.size() && observedWaits[verifiedBegins] == id
+                                      : static_cast<uint64_t>(id) == verifiedBegins),
+                "successful SDK Begin matches its native Wait");
+        ++verifiedBegins;
+        clockChanged.notify_all();
+        return result;
+    }
     struct NativeClock {
-        NativeClock() {
+        bool observeBegins{};
+        explicit NativeClock(bool verifyDiscard = false) : observeBegins(verifyDiscard) {
             const auto module = GetModuleHandleW(L"LibOVRRT64_1.dll");
             originalPrediction =
                 reinterpret_cast<decltype(originalPrediction)>(GetProcAddress(module, "ovr_GetPredictedDisplayTime"));
@@ -729,6 +907,13 @@ namespace {
             checkHr(HRESULT_FROM_WIN32(DetourAttach(reinterpret_cast<PVOID*>(&originalDisplay), display120)));
             checkHr(
                 HRESULT_FROM_WIN32(DetourAttach(reinterpret_cast<PVOID*>(&originalNativeWait), scheduledNativeWait)));
+            if (observeBegins) {
+                originalNativeBegin =
+                    reinterpret_cast<decltype(originalNativeBegin)>(GetProcAddress(module, "ovr_BeginFrame"));
+                require(originalNativeBegin, "native Begin export required");
+                checkHr(HRESULT_FROM_WIN32(
+                    DetourAttach(reinterpret_cast<PVOID*>(&originalNativeBegin), observedNativeBegin)));
+            }
             checkHr(HRESULT_FROM_WIN32(DetourTransactionCommit()));
         }
         ~NativeClock() {
@@ -736,6 +921,8 @@ namespace {
                 DetourDetach(reinterpret_cast<PVOID*>(&originalPrediction), stablePrediction) != NO_ERROR ||
                 DetourDetach(reinterpret_cast<PVOID*>(&originalDisplay), display120) != NO_ERROR ||
                 DetourDetach(reinterpret_cast<PVOID*>(&originalNativeWait), scheduledNativeWait) != NO_ERROR ||
+                (observeBegins &&
+                 DetourDetach(reinterpret_cast<PVOID*>(&originalNativeBegin), observedNativeBegin) != NO_ERROR) ||
                 DetourTransactionCommit() != NO_ERROR) {
                 std::_Exit(2);
             }
@@ -763,14 +950,12 @@ namespace virtualdesktop_openxr {
 #ifdef VDXR_PREBEGIN_OVERLAP_REGRESSION
 #include "nr_fg_prebegin_overlap_access.inc"
 #endif
-#ifdef VDXR_DELIVERY_REGRESSION
         static void selectControlledDeliveryBackend() {
             // LOAD_LOCAL_LIBOVR labels the controlled SDK Oculus. This fixture
             // explicitly emulates the VD routing policy; actual SDK calls remain
             // hooked to the same controlled backend, never a real headset.
             runtime().m_useOculusRuntime = false;
         }
-#endif
         static OpenXrRuntime& runtime() {
             return *static_cast<OpenXrRuntime*>(GetInstance());
         }
@@ -1035,6 +1220,8 @@ namespace virtualdesktop_openxr {
         }
         static unsigned nrEvaluations[2];
         inline static unsigned successfulNrEvaluations[2]{}, failedNrEvaluations[2]{};
+        inline static bool rejectRightEvaluation{};
+        inline static unsigned injectedModelFailures{};
         static unsigned invalidNrParameters;
         static std::atomic<unsigned> syntheticPresentations;
         static std::map<ovrTextureSwapChain, unsigned> nrCommits;
@@ -1051,6 +1238,8 @@ namespace virtualdesktop_openxr {
         struct DepthInput {
             double sampleTime{};
             unsigned frame{}, cycles{}, nativeCount{}, realCount{};
+            PredictionReservation reserved{};
+            bool closedByReal{};
             bool accepted{}, sampled{}, haveCamera{}, validReservation{};
             ovrLayerEyeFov camera{};
             ovrLayerEyeFovDepth real{};
@@ -1098,6 +1287,8 @@ namespace virtualdesktop_openxr {
             input.commitsAtInput = nrCommits;
             input.sampleTime = runtime().xrTimeToOvrTime(time);
             const auto& reservation = runtime().m_fgBegunReservation;
+            if (auditDepthRecovery)
+                input.reserved = reservation;
             input.validReservation = reservation.valid && reservation.multiplier >= 1 && reservation.multiplier <= 4;
             input.cycles = reservation.multiplier >= 1 && reservation.multiplier <= 4 ? reservation.multiplier : 1;
             input.sampled = frame < 4 || frame % 8 == 0 || frame >= 64;
@@ -1133,6 +1324,15 @@ namespace virtualdesktop_openxr {
                             realBank = bank;
                     }
             const bool synthetic = role != 2;
+            if (auditDepthRecovery) {
+                const auto id = static_cast<uint64_t>(presentedIds.back());
+                const auto first = input.reserved.nativeId;
+                require(id >= first && id - first < input.cycles, "depth End belongs to its source reservation");
+                const auto slot = id - first;
+                require(!synthetic || (slot < 3 && role == (slot == 2 ? 3u : slot)),
+                        "a synthetic depth role must match its own 4x slot");
+                input.closedByReal = id - first == input.cycles - 1 && !synthetic;
+            }
             require(input.validReservation || !synthetic, "invalid FG reservations present ordinary real B only");
             expectDepth[0] = expectDepth[1] = !synthetic && !depthGuideColorOnly;
             require(layer.Header.Type ==
@@ -1298,7 +1498,7 @@ namespace virtualdesktop_openxr {
                 }
             }
         }
-        static void verifyDepthResults() {
+        static void verifyDepthResults(unsigned forcedSkips) {
             auto& value = runtime();
             value.waitForAsyncSubmissionIdle();
             std::unique_lock contextLease(value.m_fgContextMutex);
@@ -1307,11 +1507,38 @@ namespace virtualdesktop_openxr {
                 require(nrCommits[chain] == ordinaryCommitsSeen[chain],
                         "unused aligned intermediates never commit; each actual ordinary End accounts for its commit");
             unsigned accepted{}, samples{}, ordinary{};
+            size_t verifiedSkips{};
+            uint64_t expectedStart{};
             for (const auto& input : depthInputs) {
                 accepted += input.accepted;
                 ordinary += !input.accepted;
-                require(input.nativeCount == input.cycles && input.realCount,
-                        "every public depth input completes all reserved native slots and presents B");
+                unsigned expired{};
+                if (auditDepthRecovery) {
+                    const auto& r = input.reserved;
+                    require(r.nativeId == expectedStart && input.closedByReal,
+                            "each depth reservation must follow the prior B and close on its own real B");
+                    expectedStart += input.cycles;
+                    for (unsigned slot = 0; slot + 1 < input.cycles; ++slot) {
+                        const auto it = skippedAt.find(r.nativeId + slot);
+                        if (it == skippedAt.end())
+                            continue;
+                        // An unready copy can expire at its own target, even after an earlier
+                        // slot was sent. This checks the next observed Wait, not decision time.
+                        const auto late =
+                            testSdkTime(it->second) - r.firstTarget - static_cast<int64_t>(slot) * r.period;
+                        require(r.valid && r.shouldRender && r.multiplier == 4 && r.period > 0 && input.frame >= 3 &&
+                                    late >= 0,
+                                "only expired synthetic depth slots can be skipped");
+                        std::cout << "DEPTH_EXPIRED input=" << input.frame << " slot=" << slot + 1
+                                  << " late_ns=" << late << '\n';
+                        ++expired;
+                    }
+                    if (input.frame == 3 && forcedSkips)
+                        require(expired >= forcedSkips, "the forced source hold must exercise skipped synthetic slots");
+                    verifiedSkips += expired;
+                }
+                require(input.nativeCount + expired == input.cycles && input.realCount,
+                        "every public depth input accounts for all reserved slots and presents B");
                 if (!input.sampled)
                     continue;
                 ++samples;
@@ -1406,6 +1633,11 @@ namespace virtualdesktop_openxr {
                             "after reuse");
                 }
             }
+            if (auditDepthRecovery)
+                require(verifiedSkips == skippedAt.size() && presentedIds.size() == verifiedBegins &&
+                            verifiedBegins == observedWaits.size() && nextWaitId == expectedStart &&
+                            nextWaitId == verifiedBegins + verifiedSkips,
+                        "every native ID is a matching Wait/Begin/End or a verified expired synthetic slot");
             require(accepted >= 64 && ordinary && depthOverwrites == depthInputs.size(),
                     "at least 64 accepted depth groups surround ordinary fallback and immediate app reuse");
             require(depthSynthetic[0] >= 4 && (requestedFrameGeneration == 2 || depthSynthetic[1] >= 4) &&
@@ -1421,6 +1653,8 @@ namespace virtualdesktop_openxr {
         }
         // Hand-derived for native512: coverage95->488,90->460; then ceil/align4.
         static int expectedSpatialSize() {
+            if (coverage == 90 && nrProcessingResolution == 90)
+                return 416;
             return coverage == 95 ? 392 : coverage == 90 ? (nrProcessingResolution == 85 ? 392 : 368) : 412;
         }
         template <unsigned eye>
@@ -1455,7 +1689,9 @@ namespace virtualdesktop_openxr {
                         ++invalidNrParameters;
                 }
             }
-            if (!hasInt("DLSSNR.Style", 2) || !hasInt("DLSSNR.Hint.Render.Preset", 2) ||
+            const char* expectedFp8 = std::getenv("VDXR_FG_TEST_EXPECT_FP8");
+            const int modelPreset = expectedFp8 && !strcmp(expectedFp8, "1") ? 1 : 2;
+            if (!hasInt("DLSSNR.Style", 2) || !hasInt("DLSSNR.Hint.Render.Preset", modelPreset) ||
                 !hasFloat("DLSSNR.Intensity", .91f) || !hasFloat("DLSSNR.LocalToneStrength", 1.f) ||
                 !hasFloat("DLSSNR.LocalStructureStrength", 1.f) || !hasFloat("DLSSNR.SkinStructureStrength", 1.f) ||
                 !hasInt("DLSSNR.ColorSubrectWidth", size) || !hasInt("DLSSNR.ColorSubrectHeight", size) ||
@@ -1467,6 +1703,14 @@ namespace virtualdesktop_openxr {
                 ++invalidNrParameters;
             // Always forward to actual Ada inference; diagnostics must not
             // substitute success or throw through the callback boundary.
+            if constexpr (eye == 1) {
+                if (rejectRightEvaluation) {
+                    std::cout << "INJECT_MODEL_REJECTION evaluate real provider eye=1\n";
+                    ++injectedModelFailures;
+                    ++failedNrEvaluations[eye];
+                    return NVSDK_NGX_Result_FAIL_PlatformError;
+                }
+            }
             const auto result = originalEvaluate[eye](commands, feature, parameters, callback);
             if (NVSDK_NGX_SUCCEED(result))
                 ++successfulNrEvaluations[eye];
@@ -1771,6 +2015,23 @@ namespace virtualdesktop_openxr {
                     "4x discard probe reaches a pending begun group before its End");
             return std::max(value.m_fgWorkerGroupNativeId.load(), value.m_fgPublishedEndNativeId.load()) + 4;
         }
+        static XrTime testSdkTime(double time) {
+            return runtime().ovrTimeToXrTime(time);
+        }
+        static PredictionReservation autoReservation(bool begun) {
+            return begun ? runtime().m_fgBegunReservation : runtime().m_fgWaitedReservation;
+        }
+        static void verifyResumePromise(const PredictionReservation& saved, const XrFrameState& promised, bool begun) {
+            const auto current = autoReservation(begun);
+            require(saved.valid && current.valid && current.nativeId == saved.nativeId &&
+                        current.firstTarget == saved.firstTarget && current.currentTarget == saved.currentTarget &&
+                        current.period == saved.period && current.historyEpoch == saved.historyEpoch &&
+                        current.autoMode == 2 && current.multiplier == saved.multiplier &&
+                        current.returnedDisplayTime == promised.predictedDisplayTime &&
+                        current.returnedDisplayTime == saved.returnedDisplayTime &&
+                        promised.predictedDisplayPeriod == saved.period * saved.multiplier,
+                    "Wait, Begin and End preserve the exact slots and times promised during resume");
+        }
         static void verifyQueuedReanchor(uint64_t expected) {
             require(runtime().m_fgWaitedReservation.nativeId == expected,
                     "pipelined Wait after 4x discard must reserve past all four pending native slots");
@@ -1949,6 +2210,51 @@ namespace virtualdesktop_openxr {
             context->Unmap(staging.Get(), 0);
             return pixels;
         }
+        static void verifyModelRecoverySetup(XrSwapchain colour) {
+            const auto& value = runtime();
+            const auto& source = *reinterpret_cast<OpenXrRuntime::Swapchain*>(colour);
+            require(!value.m_deliveryTransport && source.appSwapchain.ovrSwapchain && source.xrDesc.arraySize == 1,
+                    "packed rejection case must allocate a genuine app-owned native alias");
+        }
+        static void verifyModelRecoveryPair(XrSwapchain colour, unsigned frame, bool packedAlias, bool forceNative) {
+            auto& value = runtime();
+            value.waitForAsyncSubmissionIdle();
+            std::unique_lock contextLease(value.m_fgContextMutex);
+            std::unique_lock captureLock(captureMutex);
+            require(!value.m_precompositor.dlssnrSettings.enabled &&
+                        (value.m_precompositor.sharpenFactor > 0) == !packedAlias,
+                    "rejected NR must preserve the requested sharpening path on the same frame");
+            require(!presentedRoles.empty() && presentedRoles.back().second == 2,
+                    "rejected NR must still reach native End with a real stereo pair");
+            const auto& source = *reinterpret_cast<OpenXrRuntime::Swapchain*>(colour);
+            for (unsigned eye = 0; eye < 2; ++eye) {
+                const auto& finalSource = packedAlias ? source.resolvedSlices[0] : source.stereoProjection[eye];
+                require(finalSource.lastCommittedIndex >= 0 &&
+                            size_t(finalSource.lastCommittedIndex) < finalSource.images.size() &&
+                            finalSource.images[finalSource.lastCommittedIndex] ==
+                                value.m_precompositor.finalColour[eye],
+                        "FG must receive this frame's current ordinary source for each eye");
+                require(lastProjection.ColorTexture[eye] != value.m_dlssnrOutputSwapchain,
+                        "native End may not consume a partial NR pair");
+                if (forceNative) {
+                    require(lastProjection.ColorTexture[eye] == finalSource.ovrSwapchain &&
+                                lastProjection.Viewport[eye].Pos.x == int(eye * 512),
+                            "FG bypass must present the resolved raw alias with the current per-eye packed rectangle");
+                }
+                using Pixel = std::array<unsigned, 4>;
+                const auto presented = getCommitted(value.m_ovrSession, lastProjection.ColorTexture[eye]);
+                const auto pixels = viewportPixels(presented.Get(), lastProjection.Viewport[eye]);
+                require(pixels.size() == 512u * 512u * 4u, "the entire rejected model eye viewport must be submitted");
+                for (size_t offset = 0; offset < pixels.size(); offset += 4) {
+                    const Pixel expected = expectedOffColour[eye];
+                    for (unsigned channel = 0; channel < 4; ++channel)
+                        require(std::abs(int(pixels[offset + channel]) - int(expected[channel])) <= 2,
+                                "recovery must present the current original pixel in each eye");
+                }
+            }
+            std::cout << "MODEL_RECOVERY_PAIR frame=" << frame << " native=" << presentedIds.back()
+                      << " both current eyes preserved via " << (packedAlias ? "packed alias" : "sharpening") << '\n';
+        }
         static void verifyRealPixels(const std::filesystem::path& directory) {
             std::filesystem::create_directories(directory);
             auto& value = runtime();
@@ -2098,8 +2404,14 @@ namespace virtualdesktop_openxr {
                       << " extent=512x512 upscaling=100 sharpening=25 format=" << format << " exact\n";
         }
         static void observeId(long long id) {
-            require(id == static_cast<long long>(presentedIds.size()),
-                    "public Wait/Begin/End retains consecutive independent native IDs");
+            if (!trackSparseIds())
+                require(id == static_cast<long long>(presentedIds.size()),
+                        "public Wait/Begin/End retains consecutive independent native IDs");
+            else {
+                std::lock_guard guard(clockMutex);
+                require(presentedIds.size() < verifiedBegins && observedWaits[presentedIds.size()] == id,
+                        "End must close exactly the native ID that began");
+            }
             presentedIds.push_back(id);
         }
         static void verifyBgraFormats(bool srgb) {
@@ -2159,7 +2471,9 @@ namespace virtualdesktop_openxr {
             }
             require(value.m_precompositor.dlssnrSettings.processingResolution == nrProcessingResolution &&
                         std::abs(value.m_precompositor.dlssnrSettings.foveationSize - coverage / 100.f) < .0001f &&
-                        value.m_frameGenerationMode == requestedFrameGeneration,
+                        (requestedFrameGeneration == 5 ? value.m_autoFgEnabled && value.m_frameGenerationMode == 4 &&
+                                                             value.m_liveConfiguration.fgMode == 5
+                                                       : value.m_frameGenerationMode == requestedFrameGeneration),
                     "independent processing, coverage and session FG request remain explicit");
             require(value.m_dlssnrOutputSwapchainFormat == expected,
                     "spatial FG uses encoding-matched RGBA; FG-off and native100 keep source BGRA");
@@ -2293,6 +2607,169 @@ namespace virtualdesktop_openxr {
                       << " nextLeadMs=" << state.nextLeadMs << " evaluations=" << state.evaluations[0] << ','
                       << state.evaluations[1] << '\n';
         }
+        static void requestAutoMode(unsigned mode, bool first) {
+            auto& value = runtime();
+            require(value.m_autoFgEnabled && value.m_frameGenerationMode == 4 && value.m_liveStatus.available() &&
+                        value.m_liveConfiguration.fgMode == 5,
+                    "Auto session retains the requested mode in its live configuration");
+            if (first)
+                require(value.m_autoFgNextMode == 3, "Auto initially requests 3x");
+            value.m_autoFgNextMode = mode;
+        }
+        // Publish a new decision after the early-wait branch and before reservation.
+        // On odd inputs leave the worker's decision untouched and verify its adoption.
+        static unsigned armTimingChange(unsigned frame) {
+            struct Change {
+                unsigned from, next, expected;
+                bool special = true, deferred = true, reduceCapacity = false;
+            };
+            static constexpr Change cases[] = {{3, 1, 3},
+                                               {1, 3, 1},
+                                               {3, 3, 3},
+                                               {2, 3, 2},
+                                               {3, 2, 3},
+                                               {4, 3, 4},
+                                               {3, 4, 3},
+                                               {2, 4, 4},
+                                               {4, 2, 2},
+                                               {2, 3, 3, false},
+                                               {3, 4, 4, false},
+                                               {2, 3, 3, true, false},
+                                               {3, 2, 2, true, false},
+                                               {3, 3, 3},
+                                               {3, 2, 2, true, true, true}};
+            auto& value = runtime();
+            if (frame < 2 || frame >= 2 + 2 * std::size(cases)) {
+                requestAutoMode(3, !frame);
+                return 3;
+            }
+            const auto change = cases[(frame - 2) / 2];
+            if (frame % 2)
+                return change.next;
+            value.m_hubrisFrameGeneration = change.special;
+            value.m_useDeferredFrameWait = change.deferred;
+            requestAutoMode(change.from, false);
+            // The final transition emulates the allocator reducing capacity during Wait.
+            publishAtPrediction = [next = change.next, reduce = change.reduceCapacity] {
+                if (reduce)
+                    runtime().m_autoFgMaxMode = 2;
+                runtime().m_autoFgNextMode = next;
+            };
+            return change.expected;
+        }
+        struct AutoFloorTrial {
+            unsigned phase{}, inputs{}, nrInputs{}, nativeInputs{}, completedTwoGroups{}, previousMode{};
+            double started{};
+            bool done{};
+            bool nrEnabled() const {
+                return phase != 1;
+            }
+            void observe(unsigned frame) {
+                auto& value = runtime();
+                const auto& r = value.m_fgBegunReservation;
+                const double now = ovr_GetTimeInSeconds();
+                if (!started)
+                    started = now;
+                ++inputs;
+                const bool nr = nrEnabled();
+                if (frame >= 2 && nr)
+                    ++nrInputs;
+                require(value.m_liveConfiguration.fgMode == 5 && r.autoMode >= 1 && r.autoMode <= 4 &&
+                            nr == value.m_precompositor.dlssnrSettings.enabled,
+                        "floor trial reads the real Auto configuration and current NR setting");
+                if (!frame)
+                    require(r.autoMode == 3, "Auto independently starts at 3x");
+                if (previousMode != r.autoMode || inputs == 1) {
+                    std::cout << "AUTO_FLOOR phase=" << phase << " nr=" << nr << " input=" << frame
+                              << " requested=" << r.autoMode << " slots=" << r.multiplier
+                              << " stereo=" << r.autoGameplay << " elapsed=" << now - started << '\n';
+                    previousMode = r.autoMode;
+                }
+                // One native promise can already belong to the app when NR becomes enabled.
+                if (phase == 2 && inputs == 1) {
+                    value.waitForAsyncSubmissionIdle();
+                    require(value.m_autoFgNextMode >= 2,
+                            "the first completed re-enabled gameplay sample restores the governor floor");
+                } else if (nr) {
+                    require(r.autoMode >= 2, "Auto requested native while NR was selected");
+                }
+                if (frame >= 2) {
+                    require(successfulNrEvaluations[0] == nrInputs && successfulNrEvaluations[1] == nrInputs &&
+                                !failedNrEvaluations[0] && !failedNrEvaluations[1],
+                            "each enabled real input performs one successful vendor NR evaluation for each eye");
+                }
+                if (r.autoMode == 1 && !nr) {
+                    require(value.m_liveProducer.mode == 0 && r.multiplier == 1,
+                            "autonomous native request delivers a real-only input with NR disabled");
+                    ++nativeInputs;
+                }
+                // At transition checkpoints, identify both actually presented roles for a
+                // full 2x pair by its two immutable native IDs.
+                if (nr && r.autoMode == 2 && value.m_liveProducer.mode == 2 &&
+                    ((phase == 0 && now - started >= 36) || (phase == 2 && inputs >= 8))) {
+                    value.waitForAsyncSubmissionIdle();
+                    const auto& roles = presentedRoles;
+                    if (roles.size() >= 2 &&
+                        roles[roles.size() - 2] == std::make_pair(static_cast<long long>(r.nativeId), 0u) &&
+                        roles.back() == std::make_pair(static_cast<long long>(r.nativeId + 1), 2u)) {
+                        ++completedTwoGroups;
+                        if (phase == 2) {
+                            done = true;
+                        } else {
+                            ++phase;
+                            inputs = 0;
+                            started = now;
+                        }
+                    }
+                } else if (phase == 1 && nativeInputs == 8) {
+                    value.waitForAsyncSubmissionIdle();
+                    ++phase;
+                    inputs = 0;
+                    started = now;
+                }
+                require(now - started < 75, "autonomous floor trial reaches the next measured mode within its budget");
+            }
+        };
+        static void requestGuideOnlyDelivery() {
+            // The game still submits real stereo depth. The compositor requests colour only.
+            runtime().m_shouldUseDepth = false;
+        }
+        static void verifyAutoNative(unsigned mode, unsigned frame, const VDXRFG_StatisticsV1& before) {
+            auto& value = runtime();
+            value.waitForAsyncSubmissionIdle();
+            const auto& reservation = value.m_fgBegunReservation;
+            require(reservation.autoMode == mode, "public Wait latches requested Auto cadence through End");
+            const auto stats = statistics();
+            const auto effective = stats.pairs > before.pairs ? mode : 0u;
+            require(value.m_liveProducer.mode == effective && value.m_liveConfiguration.fgMode == 5,
+                    "published mode describes admitted synthetic work while the startup request stays Auto");
+            static bool resumedPrime{}, resumedPair{};
+            if (frame >= 20 && frame < 26 && stats.captures > before.captures) {
+                if (!resumedPrime) {
+                    require(stats.pairs == before.pairs, "first accepted input after native must prime fresh history");
+                    resumedPrime = true;
+                } else if (stats.pairs > before.pairs) {
+                    require(reservation.multiplier == 2 && stats.synthetic_frames == before.synthetic_frames + 1,
+                            "a resumed 2x pair synthesizes just its promised midpoint");
+                    resumedPair = true;
+                }
+            }
+            if (frame == 25)
+                require(resumedPrime && resumedPair, "resumed 2x produces fresh pairs within six inputs");
+            if (mode != 1)
+                return;
+            std::cout << "AUTO_NATIVE frame=" << frame << " route=" << static_cast<int>(value.m_liveProducer.route)
+                      << " captures=" << stats.captures << "/" << before.captures << " pairs=" << stats.pairs << "/"
+                      << before.pairs << " multiplier=" << reservation.multiplier
+                      << " previous=" << value.m_fgPreviousCapturedTime
+                      << " NR=" << value.m_precompositor.dlssnrSettings.enabled
+                      << " evaluated=" << successfulNrEvaluations[0] << "," << successfulNrEvaluations[1] << '\n';
+            require(value.m_liveProducer.route == live_status::Route::off && stats.captures == before.captures &&
+                        stats.pairs == before.pairs && reservation.multiplier == 1 && !value.m_fgPreviousCapturedTime &&
+                        value.m_precompositor.dlssnrSettings.enabled && successfulNrEvaluations[0] == frame - 1 &&
+                        successfulNrEvaluations[1] == frame - 1,
+                    "both vendor NR eyes run while ordinary native delivery bypasses FG capture");
+        }
         static void verifyFinal(bool nr, int size, bool drain) {
             auto& value = runtime();
             if (drain) {
@@ -2374,6 +2851,13 @@ int main(int argc, char** argv) {
         const std::string scenario = argv[3];
         if (runtimeInstrumentationOff)
             syntheticTrace.verify();
+        const bool waitAhead = scenario == "auto-pipelined-resume-depth-nr";
+        const bool autoDepth = waitAhead || scenario == "auto-switch-depth-nr";
+        const bool nativeDiscard = scenario == "auto-native-discard-nr";
+        const bool autoFloor = scenario == "auto-nr-floor-toggle";
+        const bool timingChange = scenario == "auto-timing-nr-on" || scenario == "auto-timing-nr-off";
+        const bool recordAuto = timingChange || scenario == "auto-descending" || scenario == "auto-descending-nr-off";
+        const bool autoSwitch = autoDepth || nativeDiscard || recordAuto || scenario == "auto-switch-nr";
         const bool nrReuse = scenario.rfind("delivery-nr-reuse-", 0) == 0;
         const bool nrReuseQuad = nrReuse && scenario.find("quad") != std::string::npos;
         allowQuadOnly = nrReuseQuad;
@@ -2405,7 +2889,7 @@ int main(int argc, char** argv) {
                                    scenario == "depth-aligned-nr-on-3" || scenario == "depth-aligned-nr-on-4";
         const bool depthNr = depthScenario && scenario.find("-nr-on-") != std::string::npos;
         unsigned steadyCoverage{}, steadyProcessing{};
-        for (const auto settings : {std::array<unsigned, 2>{95, 80}, {90, 80}, {90, 85}, {100, 80}})
+        for (const auto settings : {std::array<unsigned, 2>{95, 80}, {90, 80}, {90, 85}, {90, 90}, {100, 80}})
             for (const auto encoding : {"bgra", "bgra-srgb"})
                 for (const auto multiplier : {2u, 3u, 4u})
                     if (scenario == "spatial-steady-" + std::to_string(settings[0]) + "-" +
@@ -2415,6 +2899,17 @@ int main(int argc, char** argv) {
                         steadyProcessing = settings[1];
                     }
         const bool steady = steadyCoverage != 0;
+        const auto* injectedFault = std::getenv("VDXR_FG_TEST_NR_EVAL_FAILURE");
+        const bool injectedRecovery = injectedFault != nullptr;
+        const bool autoRecovery = injectedFault && !strncmp(injectedFault, "auto-", 5);
+        if (autoRecovery)
+            injectedFault += 5;
+        const bool modelRecoveryAlias = injectedFault && !strcmp(injectedFault, "packed-alias");
+        require(!injectedRecovery || modelRecoveryAlias || !strcmp(injectedFault, "sharpen"),
+                "model failure fixture selects sharpen or packed-alias");
+        constexpr unsigned injectedFrame = 9;
+        require(!injectedRecovery || (steady && scenario.back() == '3'),
+                "model fault lane requires the steady 3x spatial FG scenario");
         const bool combined = scenario == "spatial-combined-bgra-off" || scenario == "spatial-combined-bgra-srgb-off" ||
                               scenario == "spatial-combined-bgra-2" || scenario == "spatial-combined-bgra-srgb-2" ||
                               scenario == "spatial-combined-bgra-3" || scenario == "spatial-combined-bgra-srgb-3" ||
@@ -2439,23 +2934,25 @@ int main(int argc, char** argv) {
                               (spatial && scenario.find("srgb") != std::string::npos);
         const bool delivery12 = scenario.rfind("delivery-d3d12-nr-", 0) == 0;
         const bool delivery12Nr = delivery12 && scenario.find("-nr-on-") != std::string::npos;
-        const bool d3d12 = (nrReuse && scenario.find("d3d12") != std::string::npos) || delivery12 || depth12 ||
-                           !strcmp(argv[3], "nr-off-d3d12") || !strcmp(argv[3], "nr-off-d3d12-reuse") ||
+        const bool d3d12 = timingChange || (nrReuse && scenario.find("d3d12") != std::string::npos) || delivery12 ||
+                           depth12 || !strcmp(argv[3], "nr-off-d3d12") || !strcmp(argv[3], "nr-off-d3d12-reuse") ||
                            !strcmp(argv[3], "nr-off-d3d12-reuse-bypass");
         const bool cropped = depthScenario || !strcmp(argv[3], "nr-off-cropped");
-        const bool packed = !strcmp(argv[3], "nr-off-packed");
+        const bool packed = modelRecoveryAlias || !strcmp(argv[3], "nr-off-packed");
         const bool reuseFallback = nrReuseQuad || (nrReuse && scenario.find("fallback") != std::string::npos) ||
                                    !strcmp(argv[3], "nr-off-reuse-bypass") ||
                                    !strcmp(argv[3], "nr-off-d3d12-reuse-bypass");
         const bool reuse =
             nrReuse || !strcmp(argv[3], "nr-off-reuse") || !strcmp(argv[3], "nr-off-d3d12-reuse") || reuseFallback;
         const bool fallback = !strcmp(argv[3], "nr-off-bypass") || reuseFallback;
-        const bool noNr = runtimeInstrumentationOff || frameQueryScenario || modeFlip || extraScenario ||
-                          (depthScenario ? !depthNr
-                                         : !strcmp(argv[3], "nr-off-2") || !strcmp(argv[3], "nr-off-3") ||
-                                               scenario == "nr-off-4" || !strcmp(argv[3], "nr-off-upscaled") ||
-                                               cropped || packed || ((reuse || fallback) && !nrReuse) ||
-                                               (d3d12 && !delivery12Nr && !nrReuse) || busyRecovery);
+        const bool noNr =
+            scenario == "auto-timing-nr-off" || scenario == "auto-descending-nr-off" || runtimeInstrumentationOff ||
+            frameQueryScenario || modeFlip || extraScenario ||
+            (depthScenario ? !depthNr
+                           : !strcmp(argv[3], "nr-off-2") || !strcmp(argv[3], "nr-off-3") || scenario == "nr-off-4" ||
+                                 !strcmp(argv[3], "nr-off-upscaled") || cropped || (packed && !modelRecoveryAlias) ||
+                                 ((reuse || fallback) && !nrReuse) ||
+                                 (d3d12 && !delivery12Nr && !nrReuse && !timingChange) || busyRecovery);
         if (const auto rate = std::getenv("VDXR_FG_TEST_REFRESH_RATE")) {
             nativeRate = static_cast<unsigned>(std::stoul(rate));
             require(nativeRate == 30 || nativeRate == 60 || nativeRate == 72 || nativeRate == 80 || nativeRate == 90 ||
@@ -2464,20 +2961,24 @@ int main(int argc, char** argv) {
         }
         std::cout << "private backend test clock=" << nativeRate << "Hz\n";
         const bool sharpenOnly = !strcmp(argv[3], "sharpen");
-        require(nrReuse || depthScenario || noNr || discard || toggle || sharpenOnly || bgra ||
-                    !strcmp(argv[3], "native") || !strcmp(argv[3], "upscaled"),
+        require(autoFloor || autoSwitch || nrReuse || depthScenario || noNr || discard || toggle || sharpenOnly ||
+                    bgra || !strcmp(argv[3], "native") || !strcmp(argv[3], "upscaled"),
                 "known public FG scenario");
         requestedFrameGeneration =
             runtimeInstrumentationOff || frameQueryScenario || !strcmp(argv[3], "nr-off-2") ? 2 : 3;
         if (scenario == "nr-off-4" || scenario == "bgra-4" || scenario == "bgra-srgb-4" || discard4 || publication4 ||
             profile4)
             requestedFrameGeneration = 4;
+        if (autoSwitch || autoFloor)
+            requestedFrameGeneration = 5;
         if (delivery12)
             requestedFrameGeneration = static_cast<unsigned>(scenario.back() - '0');
         if (nrReuse)
             requestedFrameGeneration = static_cast<unsigned>(scenario.back() - '0');
         if (spatial)
             requestedFrameGeneration = spatialOff ? 0 : static_cast<unsigned>(scenario.back() - '0');
+        if (autoRecovery)
+            requestedFrameGeneration = 5;
         if (depthScenario)
             requestedFrameGeneration = static_cast<unsigned>(scenario.back() - '0');
         if (const auto backend = std::getenv("VDXR_FG_TEST_BACKEND")) {
@@ -2488,9 +2989,10 @@ int main(int argc, char** argv) {
         coverage = steady ? steadyCoverage : 100;
         const bool upscaled = !strcmp(argv[3], "upscaled") || !strcmp(argv[3], "nr-off-upscaled");
         nrUpscalingSetting = upscaled ? 150 : 100;
-        nrSharpenSetting = upscaled || sharpenOnly ? 25 : 0;
+        const bool injectedSharpen = injectedRecovery && !modelRecoveryAlias;
+        nrSharpenSetting = upscaled || sharpenOnly || injectedSharpen ? 25 : 0;
         nrProcessingResolution = steady ? steadyProcessing : (spatial || depthSpatial) ? 80 : 100;
-        enabled = nrReuse || toggle || bgra;
+        enabled = autoFloor || nrReuse || toggle || bgra;
         // Blocking Map readbacks inside each native End would themselves miss
         // 120Hz deadlines. Verify final pixels after draining the actual worker.
         readSubmittedColour = false;
@@ -2498,9 +3000,19 @@ int main(int argc, char** argv) {
         expectedOffColour[0] = {32, 64, 96, 255};
         expectedOffColour[1] = {144, 80, 48, 255};
         std::unique_ptr<FixtureGameProfile> profile;
+        bool mapped{};
+        auto unmapProfile = MakeScopeGuard([&] {
+            if (mapped && !mapFixtureProfile(false))
+                std::terminate();
+        });
         if (profile4) {
             globalFrameGenerationReadOverride = 2;
-            profile = std::make_unique<FixtureGameProfile>();
+        }
+        const char* nrWeights = std::getenv("VDXR_FG_TEST_NR_WEIGHTS");
+        if (profile4 || nrWeights) {
+            profile = std::make_unique<FixtureGameProfile>(profile4, nrWeights);
+            mapped = mapFixtureProfile(true);
+            require(mapped, "route only the fixture profile to the current user");
         }
         if (const auto mode = std::getenv("VDXR_FG_TEST_DEPTH_MODE"))
             requestedFrameGenerationDepthMode = std::stoul(mode);
@@ -2527,7 +3039,7 @@ int main(int argc, char** argv) {
         XrInstanceCreateInfo info{XR_TYPE_INSTANCE_CREATE_INFO};
         strcpy_s(info.applicationInfo.applicationName, "VDXR post NR frame generation regression");
         info.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
-        info.enabledExtensionCount = extraScenario ? 4 : depthScenario ? 3 : 2;
+        info.enabledExtensionCount = extraScenario ? 4 : (depthScenario || autoDepth) ? 3 : 2;
         info.enabledExtensionNames = extensions;
         XR_CHECK(xrCreateInstance(&info, &instance));
 #define LOAD(name) XR_CHECK(getProc(instance, #name, reinterpret_cast<PFN_xrVoidFunction*>(&name)));
@@ -2539,6 +3051,9 @@ int main(int argc, char** argv) {
         XR_CHECK(xrGetSystem(instance, &systemInfo, &system));
 #ifdef VDXR_DELIVERY_REGRESSION
         Regression::selectControlledDeliveryBackend();
+#else
+        if (timingChange || (recordAuto && GetEnvironmentVariableW(L"VDXR_FG_TEST_VD_TRANSPORT", nullptr, 0)))
+            Regression::selectControlledDeliveryBackend();
 #endif
         XrGraphicsRequirementsD3D11KHR requirements{XR_TYPE_GRAPHICS_REQUIREMENTS_D3D11_KHR};
         XR_CHECK(xrGetD3D11GraphicsRequirementsKHR(instance, system, &requirements));
@@ -2585,7 +3100,19 @@ int main(int argc, char** argv) {
         create.next = d3d12 ? static_cast<const void*>(&binding12) : static_cast<const void*>(&binding);
         create.systemId = system;
         XrSession session{};
+        if (modelRecoveryAlias)
+            globalFrameGenerationReadOverride = 0; // Delivery is selected at CreateSession; FG is selected at Begin.
         XR_CHECK(xrCreateSession(instance, &create, &session));
+        if (modelRecoveryAlias)
+            globalFrameGenerationReadOverride.reset();
+        if (std::getenv("VDXR_FG_TEST_CHANGE_NR_WEIGHTS_AFTER_SESSION")) {
+            require(noNr && profile && nrWeights && nrWeights[0] == '0',
+                    "launch-latch fixture must start with NR off and explicit Stock B");
+            profile->saveWeights(3);
+            require(virtualdesktop_openxr::requestedNrWeights() == virtualdesktop_openxr::NrWeights::StockB,
+                    "a running NR-off game must retain its startup model choice after a profile edit");
+            std::cout << "NR_WEIGHTS_LAUNCH_LATCH stock-b\n";
+        }
         if (modeFlip)
             requestedFrameGeneration = 0;
         if (input12)
@@ -2594,7 +3121,54 @@ int main(int argc, char** argv) {
         XR_CHECK(getProc(instance, "xrDestroySession", reinterpret_cast<PFN_xrVoidFunction*>(&destroySession)));
         {
             CompositorHooks compositor;
-            NativeClock nativeClock;
+            struct RecordedEnd {
+                long long nativeId;
+                XrTime enter, done;
+                ovrResult result;
+            };
+            std::vector<RecordedEnd> recordedEnds;
+            recordedEnds.reserve(256);
+            std::map<ovrTextureSwapChain, unsigned> usedCommits;
+            std::vector<bool> freshPairs;
+            freshPairs.reserve(256);
+            std::vector<virtualdesktop_openxr::PredictionReservation> recordedReservations;
+            recordedReservations.reserve(32);
+            if (recordAuto) {
+                std::lock_guard lock(captureMutex);
+                observeNativeEndTiming = [&](long long id, double enter, double done, ovrResult result) {
+                    recordedEnds.push_back({id, Regression::testSdkTime(enter), Regression::testSdkTime(done), result});
+                };
+            }
+            auto clearNativeTiming = MakeScopeGuard([&] {
+                std::lock_guard lock(captureMutex);
+                observeNativeEndTiming = {};
+                if (recordAuto)
+                    observeProjection = {};
+            });
+            if (recordAuto && GetEnvironmentVariableW(L"VDXR_FG_TEST_PRECISE_CLOCK", nullptr, 0)) {
+                transitionWaitTimer = CreateWaitableTimerExW(
+                    nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE);
+                require(transitionWaitTimer, "high-resolution test timer");
+                wchar_t value[24]{};
+                if (GetEnvironmentVariableW(L"VDXR_FG_TEST_DELAYED_WAIT_ID", value, std::size(value))) {
+                    delayedWaitId = std::wcstoll(value, nullptr, 10);
+                    require(delayedWaitId > 1, "delay targets a post-startup native Wait");
+                    require(GetEnvironmentVariableW(L"VDXR_FG_TEST_LATE_WAIT_MS", value, std::size(value)),
+                            "late Wait requires a target overshoot");
+                    lateWaitSeconds = std::wcstod(value, nullptr) / 1000.;
+                    require(lateWaitSeconds > 0. && lateWaitSeconds <= .030, "bounded scripted Wait overshoot");
+                }
+            }
+            auto closeTransitionWaitTimer = MakeScopeGuard([&] {
+                if (transitionWaitTimer) {
+                    CloseHandle(transitionWaitTimer);
+                    transitionWaitTimer = nullptr;
+                }
+            });
+            coldSpatialFour = spatial && !steady && requestedFrameGeneration == 4;
+            auditDepthRecovery =
+                depthScenario && requestedFrameGeneration == 4 && std::getenv("VDXR_FG_TEST_AUDIT_DEPTH_RECOVERY");
+            NativeClock nativeClock(nativeDiscard || recordAuto || coldSpatialFour || auditDepthRecovery);
             PublicFrameQuerySpy frameQueries(frameQueryScenario, projectionPoseQuery);
             auto releaseClock = MakeScopeGuard([&] {
                 nativeClock.releaseOnFailure();
@@ -2621,6 +3195,26 @@ int main(int argc, char** argv) {
                 }
             });
             observeProjection = Regression::observePresentation;
+            if (recordAuto) {
+                // Both hooks run under captureMutex. Sample at entry, before the
+                // native End can release the chain for a later presentation.
+                observeNativeCommit = Regression::observeCommit;
+                observeProjection = [&](const ovrLayerEyeFov& projection) {
+                    Regression::observePresentation(projection);
+                    const auto fresh = [&](ovrTextureSwapChain chain) {
+                        if (!chain)
+                            return false;
+                        const auto now = Regression::nrCommits[chain];
+                        return std::exchange(usedCommits[chain], now) != now;
+                    };
+                    const auto& eyes = projection.ColorTexture;
+                    require(Regression::presentedRoles.back().second == 2 || eyes[0] == eyes[1],
+                            "a generated role uses the same packed stereo bank for both eyes");
+                    const bool left = fresh(eyes[0]);
+                    const bool right = eyes[1] == eyes[0] ? left : fresh(eyes[1]);
+                    freshPairs.push_back(left && right);
+                };
+            }
             if (projectionPoseQuery)
                 observeProjection = [&](const ovrLayerEyeFov& projection) {
                     Regression::observePresentation(projection);
@@ -2654,9 +3248,11 @@ int main(int argc, char** argv) {
             const unsigned height = cropped ? 536u : 512u;
             const auto colourFormat = bgraSrgb ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
                                                : (bgra ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM);
-            auto colour = createImages(session, colourFormat, width, height, false, !d3d12);
+            auto colour = createImages(session, colourFormat, width, height, false, !d3d12, modelRecoveryAlias ? 1 : 2);
+            if (modelRecoveryAlias)
+                Regression::verifyModelRecoverySetup(colour.chain);
             std::unique_ptr<DepthPattern> depth;
-            if (depthScenario)
+            if (depthScenario || autoDepth)
                 depth = std::make_unique<DepthPattern>(session,
                                                        device.Get(),
                                                        input12.get(),
@@ -2678,20 +3274,25 @@ int main(int argc, char** argv) {
                     reuseViews.push_back(std::move(view));
                 }
             }
-            const unsigned inputs = runtimeInstrumentationOff || frameQueryScenario ? 8u
-                                    : nrReuseQuad                                   ? 64u
+            Regression::AutoFloorTrial floorTrial;
+            const unsigned inputs = autoFloor                                         ? nativeRate * 170u
+                                    : autoSwitch                                      ? 32u
+                                    : runtimeInstrumentationOff || frameQueryScenario ? 8u
+                                    : nrReuseQuad                                     ? 64u
                                     : reuse ? 4u
                                             : ((fallback || toggle || busyRecovery) ? 18u : 12u);
             unsigned beforeDiscard{};
+            uint64_t openDiscardId{};
             XrTime previousPublicTime{};
             NrLookupProbe lookupProbe;
             auto releaseSpatialObservation = MakeScopeGuard([&] { Regression::observeSpatial(false); });
-            const unsigned inputCount = depthOpacityCase ? 96u
-                                        : depthScenario  ? 70u
-                                        : steady         ? 128u
-                                        : spatial        ? 30u
-                                                         : inputs;
-            const bool recoverSpatial = spatial && !spatialOff;
+            const unsigned inputCount = injectedRecovery   ? 32u
+                                        : depthOpacityCase ? 96u
+                                        : depthScenario    ? 70u
+                                        : steady           ? 128u
+                                        : spatial          ? 30u
+                                                           : inputs;
+            const bool recoverSpatial = spatial && !spatialOff && !injectedRecovery;
             const unsigned recoveryExtraInputs = steady ? 0u : combined ? 128u : 32u;
             const unsigned maximumInputs = inputCount + (recoverSpatial ? recoveryExtraInputs : 0u);
             if (recoverSpatial)
@@ -2701,9 +3302,25 @@ int main(int argc, char** argv) {
             Regression::SpatialRecovery recoveryBaseline{};
             bool haveRecoveryBaseline{}, steadyRecovery{};
             size_t steadyPresentationStart{};
+            unsigned generatedAtRejectedPair{};
             XrFrameState queuedState{XR_TYPE_FRAME_STATE};
+            std::array<virtualdesktop_openxr::PredictionReservation, 3> resumePromises{};
             bool queuedWait{};
             for (unsigned frame = 0; frame < maximumInputs; ++frame) {
+                const unsigned autoMode = recordAuto ? (frame < 6    ? 3u
+                                                        : frame < 14 ? 4u
+                                                        : frame < 23 ? 3u
+                                                                     : 2u)
+                                                     : (frame < 10 || frame >= 26   ? 3u
+                                                        : frame >= 16 && frame < 20 ? 1u
+                                                                                    : 2u);
+                const auto guideSubmits = GuideApiSpy::submits.load(), guidePairs = GuideApiSpy::compatiblePairs.load();
+                VDXRFG_StatisticsV1 beforeAuto{};
+                if (autoSwitch && !timingChange) {
+                    Regression::requestAutoMode(autoMode, !frame);
+                    if (frame && !recordAuto)
+                        beforeAuto = Regression::statistics();
+                }
                 const bool spatialPostprocess = spatial && !steady && frame >= 8 && frame < 16;
                 const bool spatialBypass = spatial && !steady && !spatialOff && frame == 22;
                 if (spatial && !steady) {
@@ -2716,10 +3333,13 @@ int main(int argc, char** argv) {
                     nrUpscalingSetting = 100; // Upscaling is session-initialized; this phase changes sharpening only.
                     nrSharpenSetting = spatialPostprocess ? 25 : 0;
                 }
-                const bool nr = depthScenario ? (depthNr && frame != 0)
-                                              : bgra || (toggle ? (frame < 3 || frame >= 6) : (!noNr && frame != 0));
-                virtualdesktop_openxr::RuntimeInputRegression::setEnabled(nr);
-                if (depthScenario) {
+                const bool nrBypassed = injectedRecovery && frame >= injectedFrame;
+                const bool nr = autoFloor       ? floorTrial.nrEnabled()
+                                : depthScenario ? (depthNr && frame != 0)
+                                                : bgra || (toggle ? (frame < 3 || frame >= 6) : (!noNr && frame != 0));
+                if (!autoFloor || !frame || bool(enabled.load()) != nr)
+                    virtualdesktop_openxr::RuntimeInputRegression::setEnabled(nr);
+                if (depthScenario || injectedRecovery) {
                     expectedOffColour[0] = {32 + frame, 64, 96, 255};
                     expectedOffColour[1] = {144, 80 + frame, 48, 255};
                     if (depthOpacityCase && noNr) {
@@ -2734,6 +3354,7 @@ int main(int argc, char** argv) {
                 XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO};
                 XrFrameState state{XR_TYPE_FRAME_STATE};
                 const auto previousTarget = previousPublicTime;
+                const unsigned expectedMode = timingChange ? Regression::armTimingChange(frame) : autoMode;
                 if (queuedWait) {
                     state = queuedState;
                     queuedWait = false;
@@ -2746,6 +3367,67 @@ int main(int argc, char** argv) {
                 previousPublicTime = state.predictedDisplayTime;
                 XrFrameBeginInfo fb{XR_TYPE_FRAME_BEGIN_INFO};
                 XR_CHECK(xrBeginFrame(session, &fb));
+                if (recordAuto || coldSpatialFour) {
+                    recordedReservations.push_back(Regression::autoReservation(true));
+                    if (timingChange && frame >= 2) {
+                        const auto& r = recordedReservations.back();
+                        // The first capture after native has to rebuild history with B alone.
+                        const unsigned expectedSlots = frame == 5 ? 1 : expectedMode;
+                        std::cout << "AUTO_TIMING frame=" << frame << " expected=" << expectedMode
+                                  << " reserved=" << r.autoMode << " slots=" << r.multiplier << '\n';
+                        require(!publishAtPrediction && r.autoMode == expectedMode && r.multiplier == expectedSlots &&
+                                    r.valid && r.currentTarget == state.predictedDisplayTime &&
+                                    r.period * expectedSlots == state.predictedDisplayPeriod,
+                                "Auto wait timing and the reserved group must use a compatible decision");
+                    }
+                }
+                if (waitAhead && frame >= 20 && frame <= 22) {
+                    const auto step = frame - 20;
+                    if (!step)
+                        resumePromises[0] = Regression::autoReservation(true);
+                    Regression::verifyResumePromise(resumePromises[step], state, true);
+                    if (step < 2) {
+                        // Keep one public Wait ahead across both resume primes, including the first real 2x promise.
+                        XR_CHECK(xrWaitFrame(session, &wait, &queuedState));
+                        queuedWait = true;
+                        const auto next = Regression::autoReservation(false);
+                        resumePromises[step + 1] = next;
+                        Regression::verifyResumePromise(resumePromises[step], state, true);
+                        Regression::verifyResumePromise(next, queuedState, false);
+                        require(resumePromises[step].multiplier == 1 && next.multiplier == (step ? 2u : 1u) &&
+                                    next.nativeId == resumePromises[step].nativeId + 1 &&
+                                    queuedState.predictedDisplayTime > state.predictedDisplayTime,
+                                "two outstanding promises own consecutive nonoverlapping native positions");
+                    }
+                }
+                if (nativeDiscard && frame == 18) {
+                    const auto old = Regression::autoReservation(true);
+                    openDiscardId = Regression::presentedIds.size();
+                    {
+                        std::unique_lock lock(clockMutex);
+                        require(clockChanged.wait_for(lock, 2s, [&] { return verifiedBegins == openDiscardId + 1; }),
+                                "the worker opens the native ID before the app discards its frame");
+                    }
+                    require(old.nativeId == openDiscardId && old.multiplier == 1 && old.valid,
+                            "open native cycle is exactly the first app reservation");
+                    XR_CHECK(xrWaitFrame(session, &wait, &state));
+                    const auto future = Regression::autoReservation(false);
+                    require(future.valid && future.nativeId == openDiscardId + 1 &&
+                                future.returnedDisplayTime > old.returnedDisplayTime,
+                            "the future app promise has its own ID and timestamp");
+                    require(xrBeginFrame(session, &fb) == XR_FRAME_DISCARDED, "discard app frame with open SDK Begin");
+                    const auto discarded = Regression::autoReservation(true);
+                    require(!discarded.valid && discarded.nativeId == future.nativeId &&
+                                discarded.returnedDisplayTime == future.returnedDisplayTime &&
+                                discarded.reason == virtualdesktop_openxr::PredictionReservationReason::discarded,
+                            "discard preserves the returned timestamp and marks the future for ordinary recovery");
+                }
+                if (nativeDiscard && frame == 19) {
+                    const auto recovered = Regression::autoReservation(true);
+                    require(lastPredictedNativeId == static_cast<long long>(openDiscardId + 1) &&
+                                recovered.returnedDisplayTime > previousTarget && recovered.multiplier == 1,
+                            "the next unissued promise reanchors to the consecutive unconsumed SDK position");
+                }
                 if (discard && frame == 4) {
                     beforeDiscard = Regression::syntheticPresentations.load();
                     const auto previousTime = state.predictedDisplayTime;
@@ -2764,7 +3446,7 @@ int main(int argc, char** argv) {
                 if (input12) {
                     input12->fill(image, false, cropped);
                 }
-                for (unsigned eye = 0; !input12 && eye < 2; ++eye) {
+                for (unsigned eye = 0; !input12 && eye < (modelRecoveryAlias ? 1u : 2u); ++eye) {
                     const auto& tint = expectedOffColour[eye];
                     const auto pixel = (bgra ? tint[2] : tint[0]) | (tint[1] << 8) |
                                        ((bgra ? tint[0] : tint[2]) << 16) | (tint[3] << 24);
@@ -2778,7 +3460,8 @@ int main(int argc, char** argv) {
                         }
                         if (packed) {
                             const auto& right = expectedOffColour[1];
-                            const auto rightPixel = right[0] | (right[1] << 8) | (right[2] << 16) | (right[3] << 24);
+                            const auto rightPixel = (bgra ? right[2] : right[0]) | (right[1] << 8) |
+                                                    ((bgra ? right[0] : right[2]) << 16) | (right[3] << 24);
                             for (unsigned y = 0; y < height; ++y) {
                                 std::fill(rgba.begin() + y * width + 512, rgba.begin() + (y + 1) * width, rightPixel);
                             }
@@ -2822,7 +3505,7 @@ int main(int argc, char** argv) {
                         colour.chain,
                         {{packed ? static_cast<int>(eye * 512) : (cropped ? 16 : 0), cropped ? 12 : 0}, {512, 512}},
                         packed ? 0u : eye};
-                    if (depth) {
+                    if (depth && (!autoDepth || frame != 28)) {
                         views[eye].next = &depths[eye];
                         depths[eye].subImage = {depth->images.chain, depth->rect, eye};
                         depths[eye].minDepth = 0;
@@ -2889,9 +3572,12 @@ int main(int argc, char** argv) {
                     end.layers = duplicateLayers;
                 }
                 Regression::beforeInputEnd();
+                if (autoDepth)
+                    Regression::requestGuideOnlyDelivery();
                 if (depthScenario)
                     Regression::beforeDepthInput(frame, end.displayTime);
-                if (!quadOnlyInput && ((depthScenario && frame == 66) || spatialBypass ||
+                const bool forceNativeRecovery = modelRecoveryAlias && frame == injectedFrame;
+                if (!quadOnlyInput && (forceNativeRecovery || (depthScenario && frame == 66) || spatialBypass ||
                                        (fallback && frame == (reuseFallback ? 3u : 2u)))) {
                     // The third app image wraps to SDK-current minus one while
                     // successful FG has never committed its raw source chain.
@@ -2909,7 +3595,10 @@ int main(int argc, char** argv) {
                             std::this_thread::sleep_for(1ms);
                         }
                         sourceTimeout = !allowSource;
-                        std::this_thread::sleep_for(50ms);
+                        // The normal stress arm intentionally outlasts a 120 Hz group. The shorter
+                        // control checks the same pixels/ownership with time for the next input.
+                        std::this_thread::sleep_for(depthScenario && std::getenv("VDXR_FG_TEST_SHORT_GATE") ? 2ms
+                                                                                                            : 50ms);
                         sourceGate->Signal(1);
                     });
                 }
@@ -2919,7 +3608,7 @@ int main(int argc, char** argv) {
                         releaseSource.join();
                     }
                 });
-                const bool measureLookups = nr && frame >= 2 && !spatialOff && !quadOnlyInput;
+                const bool measureLookups = nr && frame >= 2 && !spatialOff && !quadOnlyInput && !nrBypassed;
                 if (measureLookups)
                     Regression::beginLookupProbe(lookupProbe);
                 VDXRFG_StatisticsV1 beforeRecovery{};
@@ -2960,13 +3649,56 @@ int main(int argc, char** argv) {
                         Regression::verifyIdleFps();
                     }
                 } else {
+                    Regression::rejectRightEvaluation = injectedRecovery && frame == injectedFrame;
                     XR_CHECK(xrEndFrame(session, &end));
+                    Regression::rejectRightEvaluation = false;
+                }
+                if (injectedRecovery &&
+                    (frame == injectedFrame || frame == injectedFrame + 1 || frame == inputCount - 1)) {
+                    Regression::verifyModelRecoveryPair(colour.chain, frame, modelRecoveryAlias, forceNativeRecovery);
+                    if (frame == injectedFrame)
+                        generatedAtRejectedPair = Regression::syntheticPresentations.load();
+                    nativeClock.reanchorAfterWarmup();
+                }
+                if (autoRecovery && frame >= 2) {
+                    const auto decision = Regression::autoReservation(true);
+                    require(decision.autoMode && decision.autoNrEnabled == !nrBypassed,
+                            "Auto accounts for effective compositor NR on the failed input and subsequent inputs");
+                }
+                if (autoFloor)
+                    floorTrial.observe(frame);
+                if (autoSwitch && !recordAuto) {
+                    Regression::verifyAutoNative(autoMode, frame, beforeAuto);
+                }
+                if (nativeDiscard && frame == 18) {
+                    std::unique_lock lock(clockMutex);
+                    require(Regression::presentedIds.size() == openDiscardId + 1 &&
+                                Regression::presentedIds.back() == openDiscardId &&
+                                verifiedBegins == openDiscardId + 1 &&
+                                !clockChanged.wait_for(lock, 1ms, [&] { return verifiedBegins > openDiscardId + 1; }),
+                            "discard ends only the open ID, disarming early Begin until a clean native group");
+                    std::cout << "AUTO_NATIVE_DISCARD opened=" << openDiscardId
+                              << " ended=" << Regression::presentedIds.back() << " next=" << openDiscardId + 1 << '\n';
+                }
+                if (waitAhead && frame >= 20 && frame <= 22) {
+                    const auto group = Regression::autoReservation(true);
+                    const auto step = frame - 20;
+                    Regression::verifyResumePromise(resumePromises[step], state, true);
+                    if (step < 2)
+                        Regression::verifyResumePromise(resumePromises[step + 1], queuedState, false);
+                    require(Regression::presentedIds.size() == group.nativeId + group.multiplier,
+                            "presenter drains exactly the positions promised to this input");
+                    std::cout << "AUTO_WAIT_AHEAD frame=" << frame << " id=" << group.nativeId
+                              << " reserved=" << group.multiplier << " next_native=" << Regression::presentedIds.size()
+                              << " predicted=" << state.predictedDisplayTime << '\n';
                 }
                 if (runtimeInstrumentationOff) {
                     syntheticTrace.verify();
                     guideApi.verifyRuntimeTiming(false);
                 }
-                if (depth) {
+                if (autoDepth)
+                    GuideApiSpy::verifyAutoGuide(frame, guideSubmits, guidePairs, waitAhead);
+                if (depthScenario) {
                     Regression::afterDepthInput(frame, end.displayTime, nr);
                     // Queue app writes immediately after EndFrame and before
                     // the next Wait/drain. Both eyes and both sources change.
@@ -2995,7 +3727,7 @@ int main(int argc, char** argv) {
                 if (measureLookups)
                     lookupProbe.finish();
                 if (measureLookups)
-                    Regression::verifyLookupResult(upscaled || sharpenOnly || spatialPostprocess);
+                    Regression::verifyLookupResult(upscaled || sharpenOnly || spatialPostprocess || injectedSharpen);
                 if (fallback && frame == 2) {
                     Regression::drainAndVerifyPixels();
                 }
@@ -3058,7 +3790,7 @@ int main(int argc, char** argv) {
                     Regression::verifyNoNrGraph();
                 }
                 if (!spatialOff && !modeFlip && !quadOnlyInput)
-                    Regression::verifyFinal(nr,
+                    Regression::verifyFinal(nr && !nrBypassed,
                                             ((51200 / nrUpscalingSetting + 3) / 4) * 4,
                                             frame <= 1 || frame == inputCount - 1 ||
                                                 (recoverSpatial && frame >= inputCount));
@@ -3066,8 +3798,8 @@ int main(int argc, char** argv) {
                     Regression::verifyPublishedSpan();
                 if (depthSpatial && nr)
                     Regression::verifySpatialFormats(false, false, frame == 66);
-                if (spatial) {
-                    Regression::verifySpatialFormats(bgraSrgb, spatialPostprocess, spatialBypass);
+                if (spatial && !nrBypassed) {
+                    Regression::verifySpatialFormats(bgraSrgb, spatialPostprocess || injectedSharpen, spatialBypass);
                     if (!spatialOff && combined && frame == 15)
                         Regression::verifyPostprocessTransitionPixels(
                             std::filesystem::path(argv[2]) / ("phase-" + std::to_string(frame)), views, bgraSrgb);
@@ -3082,7 +3814,7 @@ int main(int argc, char** argv) {
                         haveRecoveryBaseline = true;
                         Regression::printSpatialRecovery("baseline-after-bypass", frame + 1, recoveryBaseline);
                     }
-                } else if (bgra) {
+                } else if (bgra && !injectedRecovery) {
                     Regression::verifyBgraFormats(bgraSrgb);
                 }
                 Regression::verifyInternalChains();
@@ -3104,7 +3836,7 @@ int main(int argc, char** argv) {
                         Regression::printSpatialRecovery("baseline-after-startup", frame + 1, recoveryBaseline);
                     }
                 }
-                if (!frame) {
+                if (!frame && !recordAuto) {
                     observeNativeCommit = Regression::observeCommit;
                 }
                 {
@@ -3113,6 +3845,8 @@ int main(int argc, char** argv) {
                         throw std::runtime_error(captureFailure);
                 }
                 ++executedInputs;
+                if (autoFloor && floorTrial.done)
+                    break;
                 if (recoverSpatial && executedInputs >= inputCount) {
                     require(haveRecoveryBaseline,
                             "qualification requires its explicit startup or after-bypass baseline");
@@ -3135,15 +3869,197 @@ int main(int argc, char** argv) {
             if (extras)
                 Regression::verifyExtra(*extras);
             if (depthScenario)
-                Regression::verifyDepthResults();
-            const auto expectedNr = noNr ? 0u : executedInputs - (toggle ? 5u : 2u) - (nrReuseQuad ? 1u : 0u);
+                Regression::verifyDepthResults(auditDepthRecovery && !depthNr && !std::getenv("VDXR_FG_TEST_SHORT_GATE")
+                                                   ? (nativeRate == 120 ? 3u : 1u)
+                                                   : 0u);
+            if (autoFloor) {
+                require(floorTrial.done && floorTrial.completedTwoGroups == 2 && floorTrial.nativeInputs == 8,
+                        "Auto presented 2x with NR, earned native with NR disabled, then presented 2x with NR again");
+                Regression::drain();
+                std::cout << "AUTO_FLOOR_COMPLETED native_inputs=" << floorTrial.nativeInputs
+                          << " nr_evaluated=" << floorTrial.nrInputs << ',' << floorTrial.nrInputs
+                          << " inputs=" << executedInputs << '\n';
+            }
+            if (recordAuto || coldSpatialFour) {
+                Regression::drain();
+                std::lock_guard lock(captureMutex);
+                if (!captureFailure.empty())
+                    throw std::runtime_error(captureFailure);
+                require(Regression::presentedIds.size() == verifiedBegins &&
+                            nextWaitId == verifiedBegins + skippedAt.size() &&
+                            (!trackSparseIds() || observedWaits.size() == verifiedBegins) &&
+                            (!recordAuto || recordedEnds.size() == verifiedBegins) &&
+                            Regression::presentedRoles.size() == verifiedBegins,
+                        "all scheduled Wait/Begin/End calls drained");
+                require(recordedReservations.size() == executedInputs && recordedReservations.size() > 6,
+                        "each input has an issued reservation, including startup");
+                uint64_t nextId{};
+                size_t endIndex{};
+                for (const auto& r : recordedReservations) {
+                    require(r.nativeId == nextId && r.multiplier >= 1 && r.multiplier <= 4,
+                            "reservations must cover consecutive native IDs");
+                    nextId += r.multiplier;
+                    while (endIndex < Regression::presentedIds.size() &&
+                           static_cast<uint64_t>(Regression::presentedIds[endIndex]) < nextId) {
+                        require(Regression::presentedRoles[endIndex].first == Regression::presentedIds[endIndex],
+                                "projection role belongs to the closed native cycle");
+                        ++endIndex;
+                    }
+                    require(endIndex && static_cast<uint64_t>(Regression::presentedIds[endIndex - 1]) == nextId - 1 &&
+                                Regression::presentedRoles[endIndex - 1].second ==
+                                    static_cast<unsigned>(virtualdesktop_openxr::FrameGenerationRole::real),
+                            "every reservation must close with its real frame, including the final one");
+                }
+                require(nextId == nextWaitId && endIndex == verifiedBegins &&
+                            (skippedAt.empty() || skippedAt.begin()->first >= recordedReservations[6].nativeId),
+                        "all native IDs accounted for without skipping startup or priming");
+                // An unready copy can expire at its own target. A ready image
+                // may instead be skipped once the following target is reached.
+                for (const auto& [id, observed] : skippedAt) {
+                    const auto expired = [&](const virtualdesktop_openxr::PredictionReservation& r) {
+                        return r.valid && r.shouldRender && r.multiplier == 4 && id >= r.nativeId &&
+                               id - r.nativeId < 3 &&
+                               Regression::testSdkTime(observed) >=
+                                   r.firstTarget + static_cast<int64_t>(id - r.nativeId) * r.period;
+                    };
+                    require(std::count_if(recordedReservations.begin(), recordedReservations.end(), expired) == 1,
+                            "a skipped ID must be an expired synthetic slot in one 4x reservation");
+                    std::cout << "GROUP_SKIP " << id << '\n';
+                }
+            }
+            if (recordAuto) {
+                std::lock_guard lock(captureMutex);
+                require(recordedReservations.size() == 32 && !recordedEnds.empty(), "complete Auto transition sample");
+                require(Regression::presentedRoles.size() == recordedEnds.size() &&
+                            freshPairs.size() == recordedEnds.size(),
+                        "each recorded native End has a projection role");
+                for (size_t i = 0; i < recordedReservations.size(); ++i) {
+                    const auto& r = recordedReservations[i];
+                    std::cout << "TRANSITION_RESERVATION " << i << ' ' << r.nativeId << ' ' << r.autoMode << ' '
+                              << r.multiplier << ' ' << r.firstTarget << ' ' << r.currentTarget << ' ' << r.period
+                              << ' ' << r.valid << ' ' << r.historyEpoch << '\n';
+                }
+                std::vector<auto_fg_test::Handoff> handoffs(nextWaitId);
+                for (size_t i = 0; i < recordedEnds.size(); ++i) {
+                    const auto& event = recordedEnds[i];
+                    const auto role = Regression::presentedRoles[i];
+                    require(role.first == event.nativeId && event.nativeId >= 0 &&
+                                static_cast<uint64_t>(event.nativeId) < nextWaitId && event.result == ovrSuccess,
+                            "exact visible End identity");
+                    const auto id = static_cast<uint64_t>(event.nativeId);
+                    handoffs[id] = {id,
+                                    static_cast<virtualdesktop_openxr::FrameGenerationRole>(role.second),
+                                    event.enter,
+                                    event.done,
+                                    freshPairs[i]};
+                    std::cout << "TRANSITION_END " << event.nativeId << ' ' << role.second << ' ' << event.enter << ' '
+                              << event.done << ' ' << static_cast<int>(event.result) << '\n';
+                    if (delayedWaitId >= 0)
+                        std::cout << "TRANSITION_FRESH " << event.nativeId << ' ' << freshPairs[i] << '\n';
+                }
+                auto_fg_test::Recovery recovery;
+                std::array<unsigned, 5> groups{}, complete{}, timely{}, lateReal{};
+                bool injectionScored{};
+                bool successorRequired{}, successorChecked{};
+                // Inputs 0..5 cover startup, native handoffs and priming.
+                for (size_t i = 6; i < recordedReservations.size(); ++i) {
+                    const auto& r = recordedReservations[i];
+                    const auto mode = r.autoMode;
+                    const auto& prior = recordedReservations[i - 1];
+                    require(r.firstTarget >= prior.currentTarget + r.period && r.returnedDisplayTime == r.currentTarget,
+                            "the next group must honor the previous real-frame deadline and its public prediction");
+                    require(mode >= 2 && mode <= 4 && r.multiplier == mode,
+                            "every scripted group has its issued width");
+                    const auto g = auto_fg_test::score(r, handoffs);
+                    // A delayed B can make the next S1 mathematically late.
+                    // A two-group recovery alone would hide a second missed B.
+                    if (successorRequired && !successorChecked) {
+                        require(r.nativeId == static_cast<uint64_t>(delayedWaitId) + 1,
+                                "the first slot after the delayed B keeps its original ID");
+                        const auto id = r.nativeId + mode - 1;
+                        // The prediction uses seconds, while each slot truncates
+                        // its period to whole nanoseconds. Allow 1 ns per slot.
+                        require(r.firstTarget - prior.currentTarget - r.period <= prior.multiplier &&
+                                    id < handoffs.size(),
+                                "S1 recovery must keep the successor B on its original timeline");
+                        const auto& b = handoffs[id];
+                        require(b.id == id && b.committed &&
+                                    b.role == virtualdesktop_openxr::FrameGenerationRole::real &&
+                                    b.entered > r.currentTarget - r.period && b.returned >= b.entered &&
+                                    b.returned <= r.currentTarget,
+                                "fresh B must finish in its own slot even when the previous B missed");
+                        successorChecked = true;
+                    }
+                    if (delayedWaitId >= 0 && static_cast<uint64_t>(delayedWaitId) >= r.nativeId &&
+                        static_cast<uint64_t>(delayedWaitId) < r.nativeId + mode) {
+                        require(!g.timely, "a forced deadline miss must be scored");
+                        if (static_cast<uint64_t>(delayedWaitId) == r.nativeId + mode - 1) {
+                            require(g.lateReal, "a delayed real slot must be attributed to B");
+                            successorRequired = transitionWaitTimer && nativeRate == 120 && lateWaitSeconds <= .014;
+                        }
+                        injectionScored = true;
+                    }
+                    ++groups[mode];
+                    complete[mode] += g.complete;
+                    timely[mode] += g.timely;
+                    lateReal[mode] += g.lateReal;
+                    recovery.observe(r, g);
+                    std::cout << "GROUP_SCORE " << i << ' ' << mode << ' ' << g.complete << ' ' << g.timely << ' '
+                              << g.lateReal << '\n';
+                }
+                for (unsigned mode : {2u, 3u, 4u}) {
+                    std::cout << "GROUP_SUMMARY mode=" << mode << " groups=" << groups[mode]
+                              << " complete=" << complete[mode] << " timely=" << timely[mode]
+                              << " lateB=" << lateReal[mode] << '\n';
+                    require(timely[mode] != 0, "each scripted mode delivered a complete on-time group");
+                    if (delayedWaitId < 0 && transitionWaitTimer)
+                        require(timely[mode] == groups[mode], "unperturbed precise-clock groups must all be on time");
+                }
+                std::cout << "GROUP_RECOVERY resumed=" << recovery.resumed << " pending=" << recovery.pending
+                          << " longest_miss_run=" << recovery.longestMissRun
+                          << " longest_ns=" << recovery.longestRecoveryNs << '\n';
+                if (delayedWaitId >= 0) {
+                    require(!successorRequired || successorChecked, "the injected B needs a scored successor");
+                    require(injectionScored && recovery.resumed && !recovery.pending,
+                            "a forced miss must recover to a complete on-time group");
+                    if (nativeRate == 120 && lateWaitSeconds <= .012)
+                        require(recovery.resumed == 1 && recovery.longestMissRun <= 2 && skippedAt.size() <= 1,
+                                "a short injected miss must stay isolated and recover within two groups");
+                }
+            }
+            const auto expectedNr = injectedRecovery ? injectedFrame - 1u
+                                    : autoFloor      ? floorTrial.nrInputs
+                                    : noNr           ? 0u
+                                                     : executedInputs - (toggle ? 5u : 2u) - (nrReuseQuad ? 1u : 0u);
+            if (nrWeights && expectedNr) {
+                const int requested = static_cast<int>(virtualdesktop_openxr::requestedNrWeights());
+                const int effective = static_cast<int>(ngx::loadedWeights);
+                std::cout << "PROFILE_WEIGHT requested=" << requested << " loaded=" << effective << '\n';
+                const char* expected = std::getenv("VDXR_FG_TEST_EXPECT_WEIGHT");
+                require(requested == nrWeights[0] - '0' && effective == (expected ? std::stoi(expected) : requested),
+                        "profile request and active provider match the test");
+            }
+            if (injectedRecovery) {
+                require(Regression::injectedModelFailures == 1 && Regression::failedNrEvaluations[0] == 0 &&
+                            Regression::failedNrEvaluations[1] == 1 &&
+                            Regression::successfulNrEvaluations[0] == expectedNr &&
+                            Regression::successfulNrEvaluations[1] == expectedNr - 1 &&
+                            Regression::syntheticPresentations >= generatedAtRejectedPair + 8,
+                        "reject precisely the second eye once and keep generated delivery flowing afterward");
+                std::cout << "MODEL_RECOVERY_FG after=" << Regression::syntheticPresentations - generatedAtRejectedPair
+                          << " one deliberate right eye rejection, no model retry\n";
+            }
             if (modeFlip)
                 Regression::drainAndVerifyPixels(executedInputs - 1);
             else
                 Regression::verifyPixels();
-            if (spatialOff)
+            if (spatialOff) {
                 Regression::verifySpatialOffPixels();
-            else if (!noNr && !depthScenario)
+                require(Regression::successfulNrEvaluations[0] == expectedNr &&
+                            Regression::successfulNrEvaluations[1] == expectedNr &&
+                            !Regression::failedNrEvaluations[0] && !Regression::failedNrEvaluations[1],
+                        "fixed FG Off keeps both vendor NR evaluations successful on every observed real input");
+            } else if (!noNr && !depthScenario && !injectedRecovery)
                 Regression::verifyRealPixels(argv[2]);
             unsigned eyeDifference{};
             for (unsigned component = 0; component < 3; ++component)
@@ -3154,7 +4070,22 @@ int main(int argc, char** argv) {
             require(!Regression::invalidNrParameters,
                     "actual forwarded Ada evaluations preserve full NR rectangles, preset B and hair/face controls");
             const auto statistics = (spatialOff || modeFlip) ? VDXRFG_StatisticsV1{} : Regression::statistics();
-            const auto minimumSynthetic = requestedFrameGeneration ? 4u * (requestedFrameGeneration - 1) : 0u;
+            if (autoSwitch) {
+                require(Regression::successfulNrEvaluations[0] == expectedNr &&
+                            Regression::successfulNrEvaluations[1] == expectedNr &&
+                            !Regression::failedNrEvaluations[0] && !Regression::failedNrEvaluations[1],
+                        "every real vendor evaluation succeeds across the Auto transitions");
+                std::cout << "PUBLIC_AUTO evaluated=" << Regression::nrEvaluations[0] << ','
+                          << Regression::nrEvaluations[1] << " real_inputs=" << executedInputs << " native_inputs="
+                          << (timingChange ? 2
+                              : recordAuto ? 0
+                                           : 4)
+                          << " captures=" << statistics.captures << " pairs=" << statistics.pairs
+                          << " synthetic=" << statistics.synthetic_frames << '\n';
+            }
+            const auto minimumSynthetic = autoSwitch                 ? 16u
+                                          : requestedFrameGeneration ? 4u * (requestedFrameGeneration - 1)
+                                                                     : 0u;
             if (reuse) {
                 // These cases deliberately stall source processing. Ownership
                 // and late real fallback are tested independently of cadence;
@@ -3167,7 +4098,7 @@ int main(int argc, char** argv) {
                 require(Regression::syntheticPresentations >= minimumSynthetic,
                         "production native presenter must submit generated roles, not only accept GPU synthesis");
             }
-            if (spatial && !spatialOff) {
+            if (spatial && !spatialOff && !injectedRecovery) {
                 require(Regression::spatialSynthetic[0] >= 4 &&
                             (requestedFrameGeneration == 2 || Regression::spatialSynthetic[1] >= 4) &&
                             (requestedFrameGeneration != 4 || Regression::spatialSynthetic[2] >= 4),
@@ -3275,7 +4206,7 @@ int main(int argc, char** argv) {
         }
         XR_CHECK(xrDestroyInstance(instance));
         instance = XR_NULL_HANDLE;
-        guideApi.verify(depthScenario);
+        guideApi.verify(depthScenario, autoDepth);
         guideApi.verifyRuntimeTiming(true);
         if (profile4) {
             profile->remove();

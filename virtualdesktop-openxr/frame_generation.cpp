@@ -76,6 +76,7 @@ namespace virtualdesktop_openxr {
         VDXRFG_ApiV4 api4{};
         VDXRFG_ApiV5 api5{};
         VDXRFG_ApiV6 api6{};
+        VDXRFG_GetDeadlineFencesV1Fn getDeadlineFences{};
         void* context{};
         InitInfo info;
         ComPtr<ID3D11Device5> device11;
@@ -128,7 +129,7 @@ namespace virtualdesktop_openxr {
             bool active{}, failed{};
         } early;
         std::atomic<bool> poisoned{};
-        bool hostCompletionUnknown{};
+        std::atomic<bool> hostCompletionUnknown{};
         bool hostOwnsReal{}, opaqueInput{};
         HANDLE shutdownProducerEvent{};
         uint64_t shutdownRegisteredValue{};
@@ -780,6 +781,8 @@ namespace virtualdesktop_openxr {
                     }
                 }
             }
+            state->getDeadlineFences = reinterpret_cast<VDXRFG_GetDeadlineFencesV1Fn>(
+                GetProcAddress(state->module, "VDXRFG_GetDeadlineFencesV1"));
             const auto getApi6 = reinterpret_cast<VDXRFG_GetApiV6Fn>(GetProcAddress(state->module, "VDXRFG_GetApiV6"));
             if (getApi6 && api3.Submit && !info.useFidelityFxFull) {
                 auto& api6 = state->api6;
@@ -798,6 +801,11 @@ namespace virtualdesktop_openxr {
                                                                : api2.supported_create_flags;
             uint32_t createFlags = supportedFlags & (VDXRFG_CREATE_HOST_OWNS_REAL |
                                                      (info.enableGpuTiming ? VDXRFG_CREATE_GPU_TIMING : 0u));
+            if (info.variableCadence) {
+                if ((!state->api4.Create && !state->api5.Create) || !(supportedFlags & VDXRFG_CREATE_VARIABLE_CADENCE))
+                    return VDXRFG_E_REJECTED;
+                createFlags |= VDXRFG_CREATE_VARIABLE_CADENCE;
+            }
             if (info.useFidelityFxFull) {
                 createFlags |= VDXRFG_CREATE_FIDELITYFX_FULL;
                 state->info.nvidiaFlowPreset = 0;
@@ -1228,8 +1236,9 @@ namespace virtualdesktop_openxr {
                 }
             }
         }
-        if (state.producerValue == UINT64_MAX || input.slots.count == 0 || input.slots.count > 4 ||
-            (input.slots.count != 1 && input.slots.count != state.info.multiplier) || !input.serial ||
+        if (state.producerValue == UINT64_MAX || input.slots.count == 0 || input.slots.count > state.info.multiplier ||
+            (!state.info.variableCadence && input.slots.count != 1 && input.slots.count != state.info.multiplier) ||
+            (state.info.variableCadence && !state.previousSerial && input.slots.count != 1) || !input.serial ||
             input.time <= 0 || input.period <= 0 ||
             input.slots.roles[input.slots.count - 1] != FrameGenerationRole::real ||
             input.slots.targets[input.slots.count - 1] != input.time) {
@@ -1682,14 +1691,14 @@ namespace virtualdesktop_openxr {
             state.capturedBgraMask[transaction.ticket.bank] = bgraMask;
         }
         if (FAILED(hr)) {
-            state.poisoned = hr == VDXRFG_E_POISONED;
+            // A concurrent consumer can already have observed device loss.
+            if (hr == VDXRFG_E_POISONED)
+                state.poisoned = true;
             return hr;
         }
         const bool prime = state.previousSerial == 0;
-        const uint32_t expectedMask = (state.hostOwnsReal ? 0u : 4u) | (prime                        ? 0u
-                                                                        : state.info.multiplier == 4 ? 11u
-                                                                        : state.info.multiplier == 3 ? 3u
-                                                                                                     : 1u);
+        const uint32_t syntheticMask = prime ? 0u : input.slots.count == 4 ? 11u : input.slots.count == 3 ? 3u : 1u;
+        const uint32_t expectedMask = (state.hostOwnsReal ? 0u : 4u) | syntheticMask;
         if (!transaction.ticket.token || transaction.ticket.prime != static_cast<uint32_t>(prime) ||
             transaction.ticket.role_mask != expectedMask || transaction.ticket.reserved ||
             transaction.ticket.current_serial != input.serial ||
@@ -1701,6 +1710,8 @@ namespace virtualdesktop_openxr {
         }
         transaction.slots = input.slots;
         transaction.nrEnabled = input.nrEnabled;
+        transaction.producerFence = state.producer12.Get();
+        transaction.producerValue = submit.producer_value;
         state.previousSerial = input.serial;
         state.lastFullOutputValue = transaction.ticket.output_ready_value;
         state.liveTokens[transaction.ticket.bank] = transaction.ticket.token;
@@ -1770,6 +1781,31 @@ namespace virtualdesktop_openxr {
                 // Reject a broken negotiation while retaining all owned work.
                 state.poisoned = state.hostCompletionUnknown = true;
                 return VDXRFG_E_POISONED;
+            }
+        }
+        if (input.observeAutoDeadline && !transaction.ticket.prime) {
+            const auto& ticket = transaction.ticket;
+            transaction.fullOutput.fence = static_cast<ID3D12Fence*>(ticket.output_ready_fence);
+            transaction.fullOutput.value = ticket.output_ready_value;
+            if (state.firstReady12 && state.firstReadyValues[ticket.bank]) {
+                transaction.firstSynthetic = {state.firstReady12, state.firstReadyValues[ticket.bank]};
+            }
+
+            // Only the optional NVIDIA receipt separates packing from flow.
+            VDXRFG_DeadlineFencesV1 flow{};
+            flow.struct_size = sizeof(flow);
+            flow.api_version = VDXRFG_API_VERSION;
+            if (state.getDeadlineFences && state.getDeadlineFences(state.context, ticket.token, &flow) == S_OK &&
+                flow.struct_size == sizeof(flow) && flow.api_version == VDXRFG_API_VERSION &&
+                flow.token == ticket.token && flow.generation == ticket.generation &&
+                flow.previous_serial == ticket.previous_serial && flow.current_serial == ticket.current_serial &&
+                flow.pack_ready_fence && flow.flow_ready_fence && flow.pack_ready_fence != flow.flow_ready_fence &&
+                flow.pack_ready_value && flow.pack_ready_value != UINT64_MAX && flow.flow_ready_value &&
+                flow.flow_ready_value != UINT64_MAX) {
+                transaction.flowInput.fence = static_cast<ID3D12Fence*>(flow.pack_ready_fence);
+                transaction.flowInput.value = flow.pack_ready_value;
+                transaction.flowDone.fence = static_cast<ID3D12Fence*>(flow.flow_ready_fence);
+                transaction.flowDone.value = flow.flow_ready_value;
             }
         }
         state.inputOwnerToken = transaction.ticket.token;
@@ -2138,17 +2174,30 @@ namespace virtualdesktop_openxr {
     }
 
     bool FrameGeneration::copyReady(const OwnedFrameTransaction& transaction, FrameGenerationRole role) const noexcept {
-        if (!m_state || m_state->poisoned || !transaction.ticket.token || transaction.ticket.bank >= 2 ||
+        return copyStatus(transaction, role) == S_OK;
+    }
+
+    HRESULT FrameGeneration::copyStatus(const OwnedFrameTransaction& transaction,
+                                        FrameGenerationRole role) const noexcept {
+        if (m_state && m_state->poisoned)
+            return VDXRFG_E_POISONED;
+        if (!m_state || !transaction.ticket.token || transaction.ticket.bank >= 2 ||
             transaction.ownerGeneration != m_state->generation ||
             m_state->liveTokens[transaction.ticket.bank] != transaction.ticket.token ||
             (role != FrameGenerationRole::real && role != FrameGenerationRole::synthetic1 &&
              role != FrameGenerationRole::synthetic2 && role != FrameGenerationRole::synthetic3)) {
-            return false;
+            return VDXRFG_E_REJECTED;
         }
         const unsigned index = static_cast<unsigned>(role);
         const auto value = m_state->roleConsumerValues[transaction.ticket.bank][index];
+        if (!value)
+            return VDXRFG_E_REJECTED;
         const auto completed = m_state->consumer11->GetCompletedValue();
-        return value && completed != UINT64_MAX && completed >= value;
+        if (completed == UINT64_MAX) {
+            m_state->poisoned = m_state->hostCompletionUnknown = true;
+            return VDXRFG_E_POISONED;
+        }
+        return completed >= value ? S_OK : VDXRFG_E_BUSY;
     }
 
     HRESULT FrameGeneration::waitForCopy(const OwnedFrameTransaction& transaction,
@@ -2302,8 +2351,7 @@ namespace virtualdesktop_openxr {
     }
 
     void FrameGeneration::poisonLastRoleWait(const LastRoleWaitReceipt& receipt) noexcept {
-        // Exceptional settlement only: caller reacquires S before touching
-        // the plain unknown-completion flag. The active group pins this State.
+        // Exceptional settlement only. The active group pins this State.
         if (m_state && receipt.poisoned == &m_state->poisoned && receipt.ownerGeneration == m_state->generation)
             m_state->poisoned = m_state->hostCompletionUnknown = true;
     }

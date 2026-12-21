@@ -383,6 +383,7 @@ namespace virtualdesktop_openxr {
             std::deque<int> acquiredIndices;
             int lastWaitedIndex{-1};
             int lastReleasedIndex{-1};
+            uint64_t releaseSerial{}; // Protected by m_swapchainsMutex.
             bool dirty{false};
             uint32_t nextIndex{0};
 
@@ -454,6 +455,7 @@ namespace virtualdesktop_openxr {
             float sharpenFactor{0.f};
             // Producer-scoped permission; never a worker or capacity-admission flag.
             bool earlyNrPermission{};
+            bool nrFallbackReadsApplicationImages{};
             std::optional<bool> syncGpuWorkOverride;
             std::optional<bool> compositorDepthOverride;
             // State for the current frame.
@@ -736,8 +738,11 @@ namespace virtualdesktop_openxr {
         void resolveSwapchainImage(Swapchain& xrSwapchain,
                                    uint32_t slice,
                                    SwapchainImageList& resolved,
-                                   bool skipCommit = false);
-        void ensureSwapchainSliceResources(Swapchain& xrSwapchain, uint32_t slice) const;
+                                   bool skipCommit = false,
+                                   bool forcePrivateSource = false);
+        void ensureSwapchainSliceResources(Swapchain& xrSwapchain,
+                                           uint32_t slice,
+                                           bool forcePrivateSource = false) const;
         void ensureSwapchainPrecompositorResources(Swapchain& xrSwapchain, const ovrSizei& resolution);
         void populateSwapchainSlice(const Swapchain& xrSwapchain,
                                     const ovrTextureSwapChainDesc& desc,
@@ -796,12 +801,19 @@ namespace virtualdesktop_openxr {
         friend LRESULT CALLBACK wndProcWrapper(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
         // dlssnr.cpp
-        void initializeDlssnrResources();
+        // Only thrown while recording an NR list that has not been submitted.
+        struct NrModelRecordingRejected final : std::runtime_error {
+            using std::runtime_error::runtime_error;
+        };
+        [[noreturn]] void rejectNrRecording(const char* stage, uint32_t eye, NVSDK_NGX_Result result);
+        bool initializeDlssnrResources();
         void observePrivateNrRawFrame(const XrFrameEndInfo& info);
         void cleanupDlssnrResources();
         void retainDlssnrRuntimeOnCleanupFailure() noexcept;
         void unloadDlssnrModule();
         void createDlssnrFeature(uint32_t eye, const ovrSizei& resolution, ID3D12GraphicsCommandList* commands);
+        void evaluateDlssnrFeature(uint32_t eye, ID3D12GraphicsCommandList* commands);
+        void observeFp8NrPair(const ovrSizei& left, const ovrSizei& right, uint64_t fence) const;
         void releaseDlssnrFeatures();
         bool upliftSpatialLayer(const XrSwapchainSubImage** views,
                                 const XrSwapchainSubImage** depth,
@@ -997,7 +1009,10 @@ namespace virtualdesktop_openxr {
         live_status::Producer m_liveProducer;   // xrEndFrame owner
         live_status::Presenter m_livePresenter; // End owner, synchronous or worker for the entire session
 
-        uint32_t m_frameGenerationMode{};
+        uint32_t m_frameGenerationMode{}; // Fixed mode or allocated capacity in an Auto session.
+        bool m_autoFgEnabled{};
+        std::array<std::pair<XrSwapchain, uint64_t>, 2> m_autoFgLastInputs{};
+        std::atomic<uint32_t> m_autoFgNextMode{}, m_autoFgMaxMode{4};
         uint32_t m_frameGenerationBackend{};
         uint32_t m_frameGenerationNvidiaFlowPreset{};
         uint32_t m_frameGenerationDepthMode{1};

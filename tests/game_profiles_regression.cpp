@@ -20,6 +20,7 @@ int main() {
                 "extended UNC case normalization");
         require(profileId(exe) != profileId(L"C:\\ProfileFixtures\\Two\\fixture.exe"), "basename collision");
         auto absent = readEffective(HKEY_CURRENT_USER, base, exe);
+        require(absent.get("DLSSNR_Weights") == 0, "absent profile weights use stock");
         bool depthDefaultUsesAssist = absent.get("FrameGenerationDepthMode") == 1;
         std::cout << "DEPTH_DEFAULT scope=missing-global-and-profile actual="
                   << absent.get("FrameGenerationDepthMode").value_or(-1) << " expected=1\n";
@@ -39,9 +40,14 @@ int main() {
         RegSetValueExW(global, L"FrameGenerationMode", 0, REG_DWORD, reinterpret_cast<BYTE*>(&mode), sizeof(mode));
         RegSetValueExW(
             global, L"DLSSNR_Intensity", 0, REG_DWORD, reinterpret_cast<BYTE*>(&intensity), sizeof(intensity));
+        require(RegSetValueExW(
+                    global, L"DLSSNR_Weights", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&mode), sizeof(mode)) ==
+                    ERROR_SUCCESS,
+                "global weights fixture");
         RegCloseKey(global);
         auto values = readEffective(HKEY_CURRENT_USER, base, exe);
         require(values.nrValid && values.fgValid && values.get("DLSSNR_Intensity") == 83, "global inheritance");
+        require(values.get("DLSSNR_Weights") == 0, "weights must never inherit a global value");
         require(values.get("FoveationSize") == 100, "missing global/profile coverage must use full coverage");
         depthDefaultUsesAssist &= values.get("FrameGenerationDepthMode") == 1;
         std::cout << "DEPTH_DEFAULT scope=missing-global-value-and-profile actual="
@@ -115,6 +121,57 @@ int main() {
         RegCloseKey(global);
         require(depthDefaultUsesAssist, "missing global/profile depth mode must default to Depth Assist (1)");
         const wchar_t bad[] = L"100";
+        for (const DWORD requested : {0u, 2u, 3u, 4u, 5u, 1u, 6u}) {
+            require(RegSetValueExW(profile,
+                                   L"FrameGenerationMode",
+                                   0,
+                                   REG_DWORD,
+                                   reinterpret_cast<const BYTE*>(&requested),
+                                   sizeof(requested)) == ERROR_SUCCESS,
+                    "set frame generation for combined profile");
+            for (const DWORD choice : {0u, 1u, 2u, 3u}) {
+                require(RegSetValueExW(profile,
+                                       L"DLSSNR_Weights",
+                                       0,
+                                       REG_DWORD,
+                                       reinterpret_cast<const BYTE*>(&choice),
+                                       sizeof(choice)) == ERROR_SUCCESS,
+                        "set weights for combined profile");
+                values = readEffective(HKEY_CURRENT_USER, base, exe);
+                const bool validMode = requested != 1 && requested <= 5;
+                require(values.nrValid && values.fgValid == validMode &&
+                            values.get("FrameGenerationMode") == static_cast<int>(validMode ? requested : 0u) &&
+                            values.get("DLSSNR_Weights") == static_cast<int>(choice),
+                        "FG mode including Auto and weights remain independent");
+            }
+        }
+        require(
+            RegSetValueExW(
+                profile, L"FrameGenerationMode", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&mode), sizeof(mode)) ==
+                ERROR_SUCCESS,
+            "restore fixed mode for error-path checks");
+        for (const DWORD weights : {0u, 1u, 2u, 3u, 4u}) {
+            require(RegSetValueExW(profile,
+                                   L"DLSSNR_Weights",
+                                   0,
+                                   REG_DWORD,
+                                   reinterpret_cast<const BYTE*>(&weights),
+                                   sizeof(weights)) == ERROR_SUCCESS,
+                    "per-title weights fixture");
+            values = readEffective(HKEY_CURRENT_USER, base, exe);
+            require(values.nrValid && values.fgValid &&
+                        values.get("DLSSNR_Weights") == static_cast<int>(weights <= 3 ? weights : 0),
+                    "per-title weights preserve explicit stock and reject unknown variants");
+            require(readEffective(HKEY_CURRENT_USER, base, L"C:\\ProfileFixtures\\Two\\fixture.exe")
+                            .get("DLSSNR_Weights") == 0,
+                    "weights do not leak to a different image with the same basename");
+        }
+        require(
+            RegSetValueExW(profile, L"DLSSNR_Weights", 0, REG_SZ, reinterpret_cast<const BYTE*>(bad), sizeof(bad)) ==
+                ERROR_SUCCESS,
+            "wrong weights value type fixture");
+        values = readEffective(HKEY_CURRENT_USER, base, exe);
+        require(values.nrValid && values.get("DLSSNR_Weights") == 0, "bad weights use stock without disabling NR");
         RegSetValueExW(profile, L"DLSSNR_Intensity", 0, REG_SZ, reinterpret_cast<const BYTE*>(bad), sizeof(bad));
         values = readEffective(HKEY_CURRENT_USER, base, exe);
         require(!values.nrValid && values.get("DLSSNR_Enabled") == 0 && values.get("FrameGenerationMode") == 4,

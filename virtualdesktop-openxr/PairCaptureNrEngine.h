@@ -96,6 +96,12 @@ namespace virtualdesktop_openxr::nr_capture {
         bool matchesFinalColour(uint32_t frame, ID3D11Texture2D* const actual[2]) const noexcept;
         bool observeFinalDimensions(uint32_t frame, uint64_t width, uint64_t height) noexcept;
         bool finishFrameTransfer(uint32_t frame, SourceReturnGuard&) noexcept;
+        void abandonModelSample(uint64_t serial) noexcept {
+            // Keep exposed resources and SourceReturnGuard intact. An ordinary
+            // fallback is not a private neural sample and must not publish it.
+            if (selectedFrame(serial) < 2)
+                modelSampleAbandoned_ = true;
+        }
         bool postFxReady(uint32_t frame) const noexcept {
             return frame < 2 && postFxAcquired_[frame];
         }
@@ -103,7 +109,7 @@ namespace virtualdesktop_openxr::nr_capture {
             return prepared_;
         }
         uint32_t plannedFrame(uint64_t serial) const noexcept {
-            return prepared_ && serial >= firstSerial_ && serial - firstSerial_ < 2
+            return !modelSampleAbandoned_ && prepared_ && serial >= firstSerial_ && serial - firstSerial_ < 2
                        ? static_cast<uint32_t>(serial - firstSerial_)
                        : UINT32_MAX;
         }
@@ -136,6 +142,7 @@ namespace virtualdesktop_openxr::nr_capture {
         bool appendControl(uint32_t frame, const NrCallV1&, uint64_t& index) noexcept;
         bool appendAlias(uint32_t frame, const NrAliasV1&, const NrCallV1&, const NrCallV1&, uint64_t& index) noexcept;
         bool rejectUnexposed(uint64_t reason) noexcept;
+        bool modelSampleAbandoned_{};
         SnapshotStore snapshots_{};
         WarmFrameLayout warm_{};
         NrReadyV1 ready_{};

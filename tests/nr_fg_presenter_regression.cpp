@@ -1,5 +1,6 @@
 #include "frame_generation_pacing.h"
 #include "LastRoleWaitGuard.h"
+#include "fg_auto_group_score.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,99 @@ void require(bool condition, const char* message) {
 }
 
 namespace {
+    void checkGroupDeadlines() {
+        using namespace auto_fg_test;
+        constexpr int64_t period = 10000000;
+        FrameGenerationCadence cadence;
+        std::vector<Handoff> ends;
+        Recovery recovery;
+        auto first = 100 * period;
+        for (unsigned mode : {4u, 3u, 2u}) {
+            auto group = cadence.reserve(first - period, first, period, mode, ends.size());
+            group.autoMode = mode;
+            const auto plan = cadence.plan(group, first - period, true);
+            require(plan.count == mode, "normal group includes every synthetic slot and B");
+            for (unsigned i = 0; i < mode; ++i) {
+                auto target = first + i * period;
+                ends.push_back({ends.size(), plan.roles[i], target - 1, target, true});
+            }
+            const auto clean = score(group, ends);
+            require(clean.complete && clean.timely && !clean.lateReal, "complete on-time group");
+            auto wrong = group;
+            ++wrong.currentTarget;
+            require(!score(wrong, ends).complete, "a changed B deadline cannot validate the original group");
+            wrong = group;
+            wrong.autoMode = mode == 3 ? 2 : 3;
+            require(!score(wrong, ends).complete, "the recorded mode must match the reserved width");
+            auto& real = ends.back();
+            const auto saved = real;
+            real.entered += 47000000;
+            real.returned += 47000000;
+            const auto late = score(group, ends);
+            require(late.complete && !late.timely && late.lateReal, "47 ms late B cannot earn on-time credit");
+            const auto prior = ends[group.nativeId];
+            ends[group.nativeId] = {};
+            const auto skipped = score(group, ends);
+            require(!skipped.complete && !skipped.timely && skipped.lateReal, "a skipped S1 must not hide a late B");
+            ends[group.nativeId] = prior;
+            real = {saved.id, saved.role, saved.entered - period, saved.returned - period, true};
+            require(!score(group, ends).timely && !score(group, ends).lateReal, "early B must not count as on time");
+            real = saved;
+            real.returned += period / 10;
+            require(score(group, ends).timely, "Auto accepts the inclusive End return tolerance");
+            ++real.returned;
+            require(!score(group, ends).timely, "a blocked End is late despite on-time entry");
+            real = saved;
+            auto& s1 = ends[group.nativeId];
+            s1.committed = false;
+            require(!score(group, ends).complete, "reused content cannot earn a fresh slot");
+            s1.committed = true;
+            s1.role = FrameGenerationRole::real;
+            require(!score(group, ends).complete, "early B cannot replace S1 in an intact group");
+            s1.role = FrameGenerationRole::synthetic1;
+            s1.entered += 2;
+            s1.returned += 2;
+            require(!score(group, ends).timely, "late S1 fails strict entry even inside return tolerance");
+            s1.entered -= 2;
+            s1.returned -= 2;
+            if (mode > 2) {
+                auto& s2 = ends[group.nativeId + 1];
+                s2.role = FrameGenerationRole::synthetic1;
+                require(!score(group, ends).complete, "repeated S1 cannot stand in for S2");
+                s2.role = FrameGenerationRole::synthetic2;
+            }
+            ends.pop_back();
+            const auto missing = score(group, ends);
+            require(!missing.complete && !missing.timely, "missing B cannot vanish from the denominator");
+            ends.push_back(saved);
+            if (mode == 4)
+                recovery.observe(group, late);
+            else if (mode == 3)
+                recovery.observe(group, missing);
+            else
+                recovery.observe(group, clean);
+            first += mode * period;
+        }
+        require(recovery.resumed == 1 && recovery.longestMissRun == 2 && recovery.pending == 0 &&
+                    recovery.longestRecoveryNs == 5 * period,
+                "recovery counts the first complete timely group across a downshift");
+        auto gap = cadence.reserve(first - period, first, period, 2, ends.size());
+        require(gap.valid && gap.shouldRender && gap.multiplier == 2, "valid recovery reset control");
+        recovery.observe(gap, {});
+        require(recovery.pending == 1, "the epoch control starts with a real pending miss");
+        gap.nativeId += 2;
+        ++gap.historyEpoch;
+        recovery.observe(gap, {true, true, false, first + 3 * period});
+        require(recovery.resumed == 1 && !recovery.pending, "never join misses and recoveries across epochs");
+        gap.nativeId += 2;
+        recovery.observe(gap, {});
+        require(recovery.pending == 1, "the priming control starts with a real pending miss");
+        gap.nativeId += 2;
+        gap.multiplier = 1;
+        recovery.observe(gap, {});
+        require(recovery.resumed == 1 && !recovery.pending, "single-slot priming interrupts a recovery interval");
+    }
+
     void checkTwoPositionRecovery() {
         constexpr int64_t first = 100000000, period = 8000000, last = first + period;
         FrameGenerationCadence cadence;
@@ -93,6 +187,7 @@ namespace {
 } // namespace
 
 int main() {
+    checkGroupDeadlines();
     checkTwoPositionRecovery();
     checkLastRoleWait();
     FrameGenerationCadence four;

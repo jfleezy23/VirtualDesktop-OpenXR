@@ -687,7 +687,8 @@ namespace virtualdesktop_openxr::utils {
             return false;
         }
 
-        if (rect.offset.x + rect.extent.width > desc.Width || rect.offset.y + rect.extent.height > desc.Height) {
+        if (int64_t(rect.offset.x) + rect.extent.width > desc.Width ||
+            int64_t(rect.offset.y) + rect.extent.height > desc.Height) {
             return false;
         }
 

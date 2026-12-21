@@ -687,6 +687,7 @@ namespace virtualdesktop_openxr {
         // Update the state of the swapchain.
         // We never commit images here: this is because LibOVR producer/consumer model works much differently than
         // OpenXR. We will perform swapchain commits in preprocessSwapchainImage().
+        ++xrSwapchain.releaseSerial;
         xrSwapchain.lastReleasedIndex = xrSwapchain.lastWaitedIndex;
         nr_capture::sourceImageReleased(&xrSwapchain, static_cast<uint32_t>(xrSwapchain.lastReleasedIndex));
         xrSwapchain.lastWaitedIndex = -1;

@@ -4,6 +4,8 @@
 #include "utils.h"
 #include "frame_generation_layers.h"
 #include "LastRoleWaitGuard.h"
+#include "auto_fg_measurements.h"
+#include "auto_fg_deadline_attribution.h"
 
 #ifndef VDXR_PRIVATE_LAST_ROLE_WAIT_MODE
 #define VDXR_PRIVATE_LAST_ROLE_WAIT_MODE 1
@@ -111,15 +113,15 @@ namespace virtualdesktop_openxr {
                                                        FrameGenerationSourceLedger& ledger) {
         ledger = {};
         const auto& settings = m_precompositor.dlssnrSettings;
-        if (!m_frameGeneration || !m_frameGeneration->initialized() || m_frameGenerationBackend == 1 ||
-            m_frameGeneration->negotiatedDepthMode() == 2 || !m_fgPreviousCapturedTime || m_fgNeedReprime.load() ||
-            !settings.enabled || settings.foveationSize < .90f || m_frameGenerationUnavailable ||
-            !m_useAsyncSubmission || m_useApplicationDeviceForSubmission || !m_d3d11Context || isD3D12Session() ||
-            isVulkanSession() || isOpenGLSession() || !m_fgBegunReservation.valid ||
-            !m_fgBegunReservation.shouldRender || info.displayTime != m_fgBegunReservation.currentTarget ||
-            info.layerCount != 1 || !info.layers || !info.layers[0] ||
-            info.layers[0]->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION || m_layersForFrame.size() != 1 ||
-            !m_precompositor.finalColour[0] || !m_precompositor.finalColour[1] ||
+        if (m_fgBegunReservation.autoMode == 1 || !m_frameGeneration || !m_frameGeneration->initialized() ||
+            m_frameGenerationBackend == 1 || m_frameGeneration->negotiatedDepthMode() == 2 ||
+            !m_fgPreviousCapturedTime || m_fgNeedReprime.load() || !settings.enabled || settings.foveationSize < .90f ||
+            m_frameGenerationUnavailable || !m_useAsyncSubmission || m_useApplicationDeviceForSubmission ||
+            !m_d3d11Context || isD3D12Session() || isVulkanSession() || isOpenGLSession() ||
+            !m_fgBegunReservation.valid || !m_fgBegunReservation.shouldRender ||
+            info.displayTime != m_fgBegunReservation.currentTarget || info.layerCount != 1 || !info.layers ||
+            !info.layers[0] || info.layers[0]->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION ||
+            m_layersForFrame.size() != 1 || !m_precompositor.finalColour[0] || !m_precompositor.finalColour[1] ||
             m_fgPreviousHistoryEpoch != m_fgBegunReservation.historyEpoch ||
             m_fgPreviousSpace != info.layers[0]->space ||
             m_fgPreviousSharpen != std::clamp(m_precompositor.sharpenFactor, 0.f, 1.f) ||
@@ -250,10 +252,18 @@ namespace virtualdesktop_openxr {
             }
             return false;
         };
-        const bool expiredRecovery =
-            VDXR_PRIVATE_2X_RECOVERY && m_frameGenerationMode == 2 && m_fgBegunReservation.multiplier == 2 &&
-            m_fgBegunReservation.reason == PredictionReservationReason::expired2 && !m_fgBegunReservation.valid &&
-            m_fgBegunReservation.shouldRender && info.displayTime == m_fgBegunReservation.returnedDisplayTime;
+        if (m_fgBegunReservation.autoMode == 1) {
+            // Native groups use ordinary projection delivery and retain the independent NR route.
+            // A later synthetic group must prime from fresh input.
+            m_liveProducer.route = Route::off;
+            m_fgPreviousCapturedTime = 0;
+            m_fgDesiredMultiplier = 1;
+            return false;
+        }
+        const bool expiredRecovery = VDXR_PRIVATE_2X_RECOVERY && m_fgBegunReservation.multiplier == 2 &&
+                                     m_fgBegunReservation.reason == PredictionReservationReason::expired2 &&
+                                     !m_fgBegunReservation.valid && m_fgBegunReservation.shouldRender &&
+                                     info.displayTime == m_fgBegunReservation.returnedDisplayTime;
         // D3D12 resolves the quad after capacity. The worker queues its ordinary native copy
         // before opening capacity, so the next resolve can order itself after that read.
         const bool allowQuad = info.layerCount == 2 && m_deliveryTransport && isD3D12Session() && m_d3d12CommandQueue &&
@@ -494,17 +504,33 @@ namespace virtualdesktop_openxr {
                 m_precompositor.finalDepth = finalDepthForFrame;
                 m_precompositor.originalFgDepth = originalDepthForFrame;
             });
+            const auto capacity = m_autoFgEnabled ? m_autoFgMaxMode.load() : m_frameGenerationMode;
+            // Only an initial, unsubmitted allocation may be retried. The existing
+            // rollback tears down partial resources before the next app frame.
+            const auto trySmallerCapacity = [&](bool outOfMemory) {
+                // Preserve the existing 4x surface fallback. Below 3x, retry only
+                // for known memory pressure, and never retry below the 2x FG layout.
+                if (!m_autoFgEnabled || capacity <= 2 || (capacity == 3 && !outOfMemory))
+                    return false;
+                m_autoFgMaxMode = capacity - 1;
+                m_autoFgNextMode = capacity - 1;
+                Log("Auto FG will retry at %ux capacity.\n", capacity - 1);
+                return true;
+            };
+            bool allocatingSurfaces{};
+            ovrResult surfaceResult = ovrSuccess;
             try {
                 ComPtr<IDXGIDevice> device;
                 CHECK_HRCMD(m_ovrSubmissionDevice.As(&device));
                 ComPtr<IDXGIAdapter> adapter;
                 CHECK_HRCMD(device->GetAdapter(&adapter));
                 CHECK_HRCMD(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&m_fgDevice)));
+                allocatingSurfaces = true;
                 for (unsigned bankIndex = 0; bankIndex < m_fgPresentationBanks.size(); ++bankIndex) {
                     auto& bank = m_fgPresentationBanks[bankIndex];
                     for (unsigned role = 0; role < bank.size(); ++role) {
                         if ((bankIndex && role != static_cast<unsigned>(FrameGenerationRole::real)) ||
-                            (role == 1 && m_frameGenerationMode == 2) || (role == 3 && m_frameGenerationMode != 4)) {
+                            (role == 1 && capacity == 2) || (role == 3 && capacity != 4)) {
                             continue;
                         }
                         auto& slice = bank[role];
@@ -516,15 +542,16 @@ namespace virtualdesktop_openxr {
                         desc.Format =
                             m_precompositor.isProj0SRGB ? OVR_FORMAT_R8G8B8A8_UNORM_SRGB : OVR_FORMAT_R8G8B8A8_UNORM;
                         desc.MiscFlags = ovrTextureMisc_DX_Typeless;
-                        CHECK_OVRCMD(createSubmissionSwapchain(
-                            m_ovrSession, presentationDevice(), &desc, &slice.ovrSwapchain, true));
+                        CHECK_OVRCMD(surfaceResult = createSubmissionSwapchain(
+                                         m_ovrSession, presentationDevice(), &desc, &slice.ovrSwapchain, true));
                         int count{};
-                        CHECK_OVRCMD(submissionSwapchainLength(m_ovrSession, slice.ovrSwapchain, &count));
+                        CHECK_OVRCMD(surfaceResult =
+                                         submissionSwapchainLength(m_ovrSession, slice.ovrSwapchain, &count));
                         CHECK_MSG(count > 0, "Empty frame-generation presentation chain");
                         for (int index = 0; index < count; ++index) {
                             ComPtr<ID3D11Texture2D> image;
-                            CHECK_OVRCMD(submissionSwapchainBuffer(
-                                m_ovrSession, slice.ovrSwapchain, index, IID_PPV_ARGS(&image)));
+                            CHECK_OVRCMD(surfaceResult = submissionSwapchainBuffer(
+                                             m_ovrSession, slice.ovrSwapchain, index, IID_PPV_ARGS(&image)));
                             slice.images.push_back(std::move(image));
                         }
                         slice.resolution = {desc.Width, desc.Height};
@@ -533,23 +560,42 @@ namespace virtualdesktop_openxr {
             } catch (const std::exception& error) {
                 // No FG input was submitted. The active rollback owns every
                 // partial chain; the complete NR layer remains available.
+                if (allocatingSurfaces && m_fgDevice && SUCCEEDED(m_fgDevice->GetDeviceRemovedReason()) &&
+                    trySmallerCapacity(surfaceResult == ovrError_MemoryAllocationFailure))
+                    return bypass(true, Route::reprime);
                 m_frameGenerationUnavailable = true;
                 ErrorLog("Frame-generation presentation allocation failed: %s; preserving NR.\n", error.what());
                 return bypass();
+            }
+            // Route by the requested session mode. Depth Assist may start without
+            // guides or drop back to the color API and must keep its original DLL.
+            auto modulePath = std::filesystem::absolute(dllHome / L"vdxr-frame-generation.dll");
+            if (m_autoFgEnabled) {
+                // Only this module supports changing the number of slots within a session.
+                modulePath = modulePath.parent_path() / L"vdxr-frame-generation-auto.dll";
+            } else if (m_frameGenerationDepthMode == 0 && m_frameGenerationBackend == 0) {
+                const auto standard = modulePath.parent_path() / L"vdxr-frame-generation-standard.dll";
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(standard, ec)) {
+                    modulePath = standard;
+                } else {
+                    ErrorLog("Standard FG module unavailable, using the original module (error %d).\n", ec.value());
+                }
             }
             m_frameGeneration = std::make_unique<FrameGeneration>();
             FrameGeneration::InitInfo init{m_ovrSubmissionDevice.Get(),
                                            m_ovrSubmissionContext.Get(),
                                            m_fgDevice.Get(),
-                                           std::filesystem::absolute(dllHome / L"vdxr-frame-generation.dll"),
+                                           modulePath,
                                            static_cast<uint32_t>(size.w),
                                            static_cast<uint32_t>(size.h),
-                                           m_frameGenerationMode,
+                                           capacity,
                                            format};
             // The runtime does not consume module GPU statistics. Dedicated
             // offscreen benchmarks request their own timing-enabled contexts.
             init.deliveryDevice11 = m_deliveryTransport ? presentationDevice() : nullptr;
             init.deliveryContext11 = m_deliveryTransport ? presentationContext() : nullptr;
+            init.variableCadence = m_autoFgEnabled;
             init.enableGpuTiming = false;
             init.useFidelityFxFull = m_frameGenerationBackend == 1;
             init.nvidiaFlowPreset = m_frameGenerationNvidiaFlowPreset;
@@ -562,6 +608,8 @@ namespace virtualdesktop_openxr {
                     rollback.Deactivate();
                     CHECK_HRCMD(result);
                 }
+                if (result == E_OUTOFMEMORY && trySmallerCapacity(true))
+                    return bypass(true, Route::reprime);
                 m_frameGenerationUnavailable = true;
                 ErrorLog("Frame generation unavailable (backend %s, 0x%08x); preserving the real-frame path.\n",
                          init.useFidelityFxFull ? "FidelityFX full" : "NVIDIA",
@@ -613,7 +661,9 @@ namespace virtualdesktop_openxr {
             m_fgBegunReservation, m_fgPreviousCapturedTime, m_fgPreviousCapturedTime != 0);
         if (ledger && frameGenerationSourcesMatch(info, input, *ledger))
             input.contentEpoch = ledger->epoch;
-        const bool collectDepthDiagnostics = IsTraceEnabled() || m_liveStatus.available();
+        const bool traceCapture = IsTraceEnabled();
+        input.observeAutoDeadline = m_autoFgEnabled && traceCapture;
+        const bool collectDepthDiagnostics = traceCapture || m_liveStatus.available();
         FrameGeneration::CaptureDiagnostics depthDiagnostics{};
         const auto result = m_frameGeneration->capture(
             input, m_fgTransactionForFrame, collectDepthDiagnostics ? &depthDiagnostics : nullptr);
@@ -621,7 +671,8 @@ namespace virtualdesktop_openxr {
             log::g_traceProvider,
             "FG_Capture",
             TLArg(input.serial, "Serial"),
-            TLArg(m_frameGenerationMode, "RequestedMultiplier"),
+            TLArg(m_fgBegunReservation.autoMode ? m_fgBegunReservation.autoMode : m_frameGenerationMode,
+                  "RequestedMultiplier"),
             TLArg(m_fgBegunReservation.multiplier, "ReservedMultiplier"),
             TLArg(input.slots.count, "Slots"),
             TLArg(input.time, "Target"),
@@ -1003,17 +1054,26 @@ namespace virtualdesktop_openxr {
         std::vector<ovrLayer_Union> ownedLayers;
         DeliveryTransport::Batch ownedDelivery;
         long long nativeId{};
+        unsigned governorCapacity = 4;
+        vdxr::auto_fg::Governor autoGovernor;
+        std::unique_ptr<AutoFgMeasurements> autoMeasurements;
+        NativePrimeFenceSample priorNativeFence;
         try {
+            if (m_autoFgEnabled)
+                autoMeasurements = std::make_unique<AutoFgMeasurements>();
             SetThreadPriority(GetCurrentThread(),
                               getSetting("async_submission_priority").value_or(THREAD_PRIORITY_TIME_CRITICAL));
             bool begun{};
-            bool started{};
+            bool started{}, afterNativeGroup{};
             struct CompletedStereoFrame {
                 ovrLayer_Union layer{};
                 ovrViewScaleDesc scale{};
                 uint64_t serial{}, throughSerial{}, ownerGeneration{}, ticketGeneration{}, historyEpoch{};
+                int64_t contentTarget{};
+                bool visible{};
                 uint32_t bank{};
                 int colourIndex{-1}, depthIndex{-1};
+                double realEndReturn{};
             } retainedStereo;
             struct NativeTiming {
                 bool enabled{};
@@ -1023,7 +1083,9 @@ namespace virtualdesktop_openxr {
                 unsigned waitAttempts{};
             } timing;
             const auto timingNow = [](bool enabled) { return enabled ? ovr_GetTimeInSeconds() : 0.; };
+            double autoSdkMs{};
             const auto beginNative = [&] {
+                autoSdkMs = 0;
                 CHECK_MSG(nativeId != LLONG_MAX, "Frame-generation native ID exhausted");
                 timing = {};
                 timing.enabled = IsTraceEnabled();
@@ -1089,22 +1151,29 @@ namespace virtualdesktop_openxr {
                     contextLease.lock();
                     timing.beginLeaseAcquired = timingNow(timing.enabled);
                 }
-                timing.beginEnter = timingNow(timing.enabled);
+                timing.beginEnter = timingNow(timing.enabled || m_autoFgEnabled);
                 const auto beginResult = beginSubmissionFrame(m_ovrSession, nativeId);
-                timing.beginReturn = timingNow(timing.enabled);
+                timing.beginReturn = timingNow(timing.enabled || m_autoFgEnabled);
+                if (m_autoFgEnabled)
+                    autoSdkMs += (timing.beginReturn - timing.beginEnter) * 1000.;
                 timing.beginResult = static_cast<int>(beginResult);
                 CHECK_OVRCMD(beginResult);
                 begun = true;
                 return true;
             };
             while (true) {
+                bool beginBeforePacket{};
                 {
                     std::unique_lock lock(m_asyncSubmissionMutex);
                     if (m_terminateAsyncThread) {
                         break;
                     }
+                    // Ordinary native inputs clear FG history. The first returning capture
+                    // must prime, so this one next physical ID cannot skip to a synthetic slot.
+                    beginBeforePacket = !started || (afterNativeGroup && m_layersForAsyncSubmission.empty() &&
+                                                     m_autoFgNextMode.load() == 1);
                 }
-                if (!started) {
+                if (beginBeforePacket) {
                     if (!beginNative()) {
                         break;
                     }
@@ -1122,7 +1191,7 @@ namespace virtualdesktop_openxr {
                         lock, [&] { return m_terminateAsyncThread || !m_layersForAsyncSubmission.empty(); });
                     if (m_terminateAsyncThread) {
                         if (begun && !m_asyncSubmissionError) {
-                            // Startup can leave a healthy Begin awaiting its first packet.
+                            // Startup or ordinary Auto native can leave an open Begin without its packet.
                             // Teardown retains any queued transaction and its layers.
                             lock.unlock();
                             std::unique_lock contextLease(m_fgContextMutex, std::defer_lock);
@@ -1176,9 +1245,88 @@ namespace virtualdesktop_openxr {
                     reservation.multiplier >= 1 && reservation.multiplier <= 4 ? reservation.multiplier : 1;
                 const bool matchingReservation =
                     reservation.valid && reservation.nativeId == static_cast<uint64_t>(nativeId);
+                AutoFgSource autoSource = AutoFgSource::unknown;
+                const double firstTarget = xrTimeToOvrTime(reservation.firstTarget);
+                // Only investigate a measured synthetic-slot shortfall. A healthy group
+                // already demonstrates readiness with its S1 handoff.
+                const bool measureSource = autoMeasurements && autoMeasurements->needsSourceObservation() &&
+                                           reservation.autoGameplay && reservation.autoMode > 1 &&
+                                           cycles == reservation.autoMode && matchingReservation &&
+                                           !transaction.ticket.prime && transaction.producerFence &&
+                                           reservation.sourceEndSeconds < firstTarget;
+                struct DeadlineObservations {
+                    AutoFgDeadlineWitness source, flowInput, flow, firstSynthetic, fullOutput;
+                    struct Handoff {
+                        double entry{}, returned{}, copyReady{};
+                    };
+                    std::array<Handoff, 3> handoffs{};
+                };
+                std::optional<DeadlineObservations> deadlineTrace;
+                if (traceGroup && m_autoFgEnabled && matchingReservation && reservation.autoGameplay &&
+                    reservation.autoMode == cycles && cycles > 1 && !transaction.ticket.prime) {
+                    deadlineTrace.emplace();
+                    if (reservation.sourceEndSeconds > 0)
+                        deadlineTrace->source.observe(
+                            reservation.sourceEndSeconds, reservation.sourceEndSeconds, false);
+                }
+                const bool traceTicket = deadlineTrace && hasGpuOutput && transaction.fullOutput.fence &&
+                                         transaction.slots.count == cycles && transaction.producerFence &&
+                                         transaction.ticket.current_serial == sourceSerial;
+                const auto sampleDeadlineFences = [&] {
+                    struct Probe {
+                        ID3D12Fence* fence;
+                        uint64_t targetValue;
+                        AutoFgDeadlineWitness& witness;
+                        uint64_t completed{};
+                    };
+                    auto& trace = *deadlineTrace;
+                    Probe probes[] = {
+                        {transaction.producerFence, transaction.producerValue, trace.source},
+                        {transaction.flowInput.fence.Get(), transaction.flowInput.value, trace.flowInput},
+                        {transaction.flowDone.fence.Get(), transaction.flowDone.value, trace.flow},
+                        {transaction.firstSynthetic.fence.Get(),
+                         transaction.firstSynthetic.value,
+                         trace.firstSynthetic},
+                        {transaction.fullOutput.fence.Get(), transaction.fullOutput.value, trace.fullOutput}};
+                    // Bracket the whole nonblocking sample. Uncertainty across
+                    // the target is preferable to extra clock reads per fence.
+                    const auto before = ovr_GetTimeInSeconds();
+                    for (auto& probe : probes) {
+                        if (probe.fence && probe.targetValue && probe.targetValue != UINT64_MAX)
+                            probe.completed = probe.fence->GetCompletedValue();
+                        else
+                            probe.fence = nullptr;
+                    }
+                    const auto after = ovr_GetTimeInSeconds();
+                    for (auto& probe : probes) {
+                        if (!probe.fence)
+                            continue;
+                        if (probe.completed == UINT64_MAX)
+                            probe.witness.invalidate();
+                        else
+                            probe.witness.observe(before, after, probe.completed >= probe.targetValue);
+                    }
+                };
+                if (traceTicket)
+                    sampleDeadlineFences();
+
+                bool recheckSourceAfterTarget{};
+                const auto observeAutoSource = [&](double beforeRead) {
+                    const auto completed = transaction.producerFence->GetCompletedValue();
+                    if (completed != UINT64_MAX) {
+                        const bool ready = completed >= transaction.producerValue;
+                        recheckSourceAfterTarget = !ready && beforeRead < firstTarget;
+                        const auto afterRead = ready && beforeRead < firstTarget ? ovr_GetTimeInSeconds() : beforeRead;
+                        autoSource = autoFgSourceAtDeadline(firstTarget, beforeRead, afterRead, ready);
+                    }
+                };
+                if (measureSource)
+                    observeAutoSource(ovr_GetTimeInSeconds());
                 // Cross-group replay owns only the previous projection's pixels and pose.
-                const bool retainReal = hasGpuOutput && !hasHud && m_deliveryTransport && transaction.nrEnabled &&
-                                        matchingReservation && reservation.shouldRender;
+                const bool autoFrameGroup = m_autoFgEnabled && reservation.autoMode > 1 && reservation.autoGameplay;
+                const bool retainReal = hasGpuOutput && !hasHud && m_deliveryTransport &&
+                                        (transaction.nrEnabled || autoFrameGroup) && matchingReservation &&
+                                        reservation.shouldRender;
                 const bool continuesRetainedLineage =
                     hasGpuOutput && retainedStereo.serial && !transaction.ticket.prime &&
                     retainedStereo.throughSerial == transaction.ticket.previous_serial &&
@@ -1238,7 +1386,7 @@ namespace virtualdesktop_openxr {
                         retainedStereo = {};
                     // No current dependency may get ahead of a possible repeat
                     // on P. An already-ready B keeps the existing staging order.
-                    deferredReal = retainedStereo.serial && !currentRealInputReady();
+                    deferredReal = transaction.nrEnabled && retainedStereo.serial && !currentRealInputReady();
                     if (!deferredReal)
                         stageReal();
                 } else {
@@ -1263,11 +1411,15 @@ namespace virtualdesktop_openxr {
                 const bool recoverExpiredSlots = generated && !begun && (cycles == 4 || skipExpiredThree);
                 const bool recoverReadyContent =
                     generated && !begun && !recoverExpiredSlots && m_deliveryTransport && (cycles == 2 || cycles == 3);
+                const bool afterLateB = (recoverReadyContent || (cycles == 4 && recoverExpiredSlots)) &&
+                                        autoFrameGroup && retainReal && retainedStereo.serial &&
+                                        retainedStereo.visible && retainedStereo.realEndReturn >= firstTarget;
                 // Comparison arm: retain preparation and producer admission
                 // before the SDK's blocking timing calls. Recovery and
                 // independent-End lease release remain enabled.
                 bool stopping{};
                 unsigned firstUsefulSlot{};
+                AutoFgReadyS1 autoReadyS1{};
                 const auto awaitRole = [&](FrameGenerationRole role, int64_t target) {
                     const auto deadline = xrTimeToOvrTime(target);
                     const auto realDeadline = xrTimeToOvrTime(transaction.slots.targets[transaction.slots.count - 1]);
@@ -1300,7 +1452,11 @@ namespace virtualdesktop_openxr {
                         }
                         if (result != VDXRFG_E_BUSY) {
                             CHECK_HRCMD(result);
-                            return finish(ovr_GetTimeInSeconds() < realDeadline);
+                            const double observed = ovr_GetTimeInSeconds();
+                            if (result == S_OK && reservation.autoMode > 1 && role == FrameGenerationRole::synthetic1 &&
+                                !autoReadyS1.serial)
+                                autoReadyS1 = {transaction.ticket.current_serial, observed};
+                            return finish(observed < realDeadline);
                         }
                         if (!completionEvent || ovr_GetTimeInSeconds() >= deadline) {
                             return finish(false);
@@ -1330,6 +1486,8 @@ namespace virtualdesktop_openxr {
                         }
                     }
                 };
+                std::array<AutoFgEnd, 4> autoEnds;
+                unsigned autoEndCount{};
                 bool retainedMissNoted{};
                 const auto noteRetainedPresentationMiss = [&] {
                     if (!retainedMissNoted) {
@@ -1349,6 +1507,36 @@ namespace virtualdesktop_openxr {
                     return slot;
                 };
                 unsigned firstReplaySlot{};
+                // Auto must advance the visible predecessor at least once per group.
+                // Preserve the independent replay path until B. At B use the normal
+                // GPU-ordered colour and depth copies even if NR is still in flight.
+                const auto stageDeferredReal = [&](unsigned slot) {
+                    if (!currentRealInputReady() && !(autoFrameGroup && slot == cycles - 1))
+                        return;
+                    stageReal();
+                    deferredReal = false;
+                    // A replay or a skipped slot consumed only that slot. Recover
+                    // a completed tail, at its original fraction, before B.
+                    if (autoFrameGroup && slot && slot < cycles - 1 && !missedPredecessor && retainedStereo.visible &&
+                        m_frameGeneration->ready(transaction) &&
+                        ovrTimeToXrTime(ovr_GetTimeInSeconds()) < transaction.slots.targets[slot + 1]) {
+                        firstUsefulSlot = slot;
+                        for (unsigned tail = slot; tail < cycles - 1; ++tail)
+                            prepareRole(transaction.slots.roles[tail]);
+                        generated = true;
+                    }
+                };
+                if (deferredReal && autoFrameGroup && generated && !begun && reservation.period > 0) {
+                    // The SDK can return an entire group before S1's photon
+                    // target. Give pending NR the ordinary S1 completion event
+                    // for at most one slot, reserving a full slot of render lead.
+                    const auto now = ovrTimeToXrTime(ovr_GetTimeInSeconds());
+                    if (firstTarget > 0 && transaction.slots.targets[0] - now >= 2 * reservation.period &&
+                        awaitRole(FrameGenerationRole::synthetic1, now + reservation.period)) {
+                        std::unique_lock contextLease(m_fgContextMutex);
+                        stageDeferredReal(0);
+                    }
+                }
                 if (deferredReal) {
                     // Honour the native render lead. Do not wait for S1's
                     // full slot deadline when there is already a ready pair.
@@ -1360,16 +1548,13 @@ namespace virtualdesktop_openxr {
                     }
                     if (!stopping) {
                         std::unique_lock contextLease(m_fgContextMutex);
-                        if (currentRealInputReady()) {
-                            stageReal();
-                            deferredReal = false;
-                        }
+                        stageDeferredReal(firstReplaySlot);
                     }
                 }
                 // A deferred B can become ready during Begin. Prepare the
                 // already-open slot normally, then keep the closed-slot skip
                 // policy for any subsequent 4x slots that expire.
-                if (generated && !deferredReal && !stopping && (!recoverExpiredSlots || begun)) {
+                if (generated && !firstReplaySlot && !deferredReal && !stopping && (!recoverExpiredSlots || begun)) {
                     generated = awaitRole(FrameGenerationRole::synthetic1, transaction.slots.targets[0]);
                     if (!generated) {
                         noteFrameGenerationPresentationMiss();
@@ -1378,7 +1563,7 @@ namespace virtualdesktop_openxr {
                 std::unique_lock contextLease(m_fgContextMutex);
                 if (deferredReal)
                     generated = false;
-                if (generated && !stopping && (!recoverExpiredSlots || begun)) {
+                if (generated && !firstReplaySlot && !stopping && (!recoverExpiredSlots || begun)) {
                     // Only S1 may be complete. Do not queue an unresolved tail
                     // dependency ahead of its native handoff or independent B.
                     const unsigned copies = m_frameGeneration->ready(transaction) ? cycles - 1 : 1;
@@ -1423,6 +1608,7 @@ namespace virtualdesktop_openxr {
                 ovrLayer_Union realLayer{};
                 ovrLayer_Union lastSyntheticLayer{};
                 unsigned lastSyntheticSlot = cycles;
+                bool lastSyntheticVisible{};
                 bool realPresented{};
                 bool repeatedStereo{};
                 CompletedStereoFrame completedStereo;
@@ -1535,10 +1721,9 @@ namespace virtualdesktop_openxr {
                         }
                         if (slot != firstReplaySlot) {
                             contextLease.lock();
-                            if (currentRealInputReady()) {
-                                stageReal();
-                                deferredReal = false;
-                            }
+                            stageDeferredReal(slot);
+                            if (generated)
+                                openAdmission();
                         }
                         if (deferredReal) {
                             // Re-submit the previous committed colour/depth
@@ -1547,6 +1732,7 @@ namespace virtualdesktop_openxr {
                             if (contextLease.owns_lock())
                                 contextLease.unlock();
                             const ovrLayerHeader* layers[] = {&retainedStereo.layer.Header};
+                            const auto endEnter = timingNow(m_autoFgEnabled);
                             const auto result = endSubmissionFrame(m_ovrSession,
                                                                    nativeId,
                                                                    &retainedStereo.scale,
@@ -1554,6 +1740,21 @@ namespace virtualdesktop_openxr {
                                                                    1,
                                                                    retainedStereo.serial,
                                                                    FrameGenerationRole::real);
+                            if (m_autoFgEnabled) {
+                                const auto end = ovr_GetTimeInSeconds();
+                                if (takeAutoFgSourceRecheck(recheckSourceAfterTarget, firstTarget, end))
+                                    observeAutoSource(end);
+                                autoEnds[autoEndCount++] = {end,
+                                                            0,
+                                                            autoSdkMs + (end - endEnter) * 1000.,
+                                                            retainedStereo.serial,
+                                                            static_cast<unsigned>(FrameGenerationRole::real),
+                                                            slot,
+                                                            false,
+                                                            result == ovrSuccess,
+                                                            false,
+                                                            true};
+                            }
                             ++nativeId;
                             begun = false;
                             CHECK_OVRCMD(result);
@@ -1652,6 +1853,22 @@ namespace virtualdesktop_openxr {
                     // can advance after a blocking Begin, but never before its
                     // original time or backwards after B has been presented.
                     unsigned contentSlot = slot;
+                    const auto reservedTarget = reservation.firstTarget + slot * reservation.period;
+                    // A native cycle is already open. Prefer replay past the midpoint unless
+                    // the late-B probe below can recover a completed S1. Its successor,
+                    // especially B, keeps its original SDK ID, pose and schedule.
+                    bool expiredAutoSlot{};
+                    if (autoFrameGroup && retainReal && generated && !realPresented && slot < cycles - 1 &&
+                        reservation.period > 0) {
+                        const auto begunAt = ovrTimeToXrTime(timing.beginReturn);
+                        // Once B is due, keep the normal recovery that can deliver it immediately.
+                        expiredAutoSlot = begunAt >= reservedTarget + reservation.period / 2 &&
+                                          begunAt < transaction.slots.targets[cycles - 1];
+                    }
+                    bool replayLateSynthetic =
+                        expiredAutoSlot && lastSyntheticSlot < cycles - 1 && lastSyntheticVisible;
+                    bool replayPreviousReal = expiredAutoSlot && lastSyntheticSlot >= cycles - 1 &&
+                                              retainedStereo.serial && retainedStereo.visible;
                     if (recoverReadyContent && !repeatedStereo && !generated && !realPresented && !slot &&
                         !admissionOpened) {
                         // Source work can finish inside the blocking SDK Begin
@@ -1683,10 +1900,76 @@ namespace virtualdesktop_openxr {
                             }
                         }
                     }
-                    if (recoverReadyContent) {
+                    double copyWaitEnter{}, copyWaitReturn{};
+                    bool recoveredCopyReady{};
+                    // If the previous B ran through S1, a completed copy can still beat a replay.
+                    // Keep replay selected until the probe succeeds. Never reopen the ordinary
+                    // copy wait or reacquire a producer lease just to salvage an expired S1.
+                    const bool probeExpiredS1 = replayPreviousReal && afterLateB && !slot &&
+                                                !lastRoleWait.consumerFence &&
+                                                (admissionOpened || contextLease.owns_lock());
+                    // At 4x only an already opened S1 may enter here. Unopened slots
+                    // retain the pre-Begin skip policy above.
+                    if ((recoverReadyContent && !replayLateSynthetic && !replayPreviousReal) || probeExpiredS1) {
                         const auto now = ovrTimeToXrTime(ovr_GetTimeInSeconds());
                         if (realPresented || slot == cycles - 1 || now >= transaction.slots.targets[cycles - 1]) {
-                            generated = false;
+                            // A failed S1 probe must leave the original replay state intact.
+                            // In particular, 4x still needs generated to skip expired S2/S3.
+                            if (!probeExpiredS1)
+                                generated = false;
+                        } else if (afterLateB && generated && !lastRoleWait.consumerFence &&
+                                   now >= reservation.firstTarget &&
+                                   (lastSyntheticSlot == cycles || lastSyntheticVisible)) {
+                            // B consumed S1's deadline. Probe after any source
+                            // recovery in Begin. A 3x S2 cycle must check its own
+                            // copy even if S1 completed inside the second Wait.
+                            const unsigned due = cycles == 3 && now >= transaction.slots.targets[1] ? 1u : contentSlot;
+                            const auto role = transaction.slots.roles[due];
+                            if (lastSyntheticSlot == cycles || due > lastSyntheticSlot) {
+                                const bool staged = preparedImages[static_cast<unsigned>(role)] >= 0;
+                                const auto halfSlot = transaction.slots.targets[due] + reservation.period / 2;
+                                const bool canFinishS1 = !slot && !due && (admissionOpened || contextLease.owns_lock());
+                                // Accept S1 for up to one existing copy-event budget beyond the
+                                // midpoint. At 144 Hz this still leaves 2.47 ms before S2 or B.
+                                const auto expires =
+                                    halfSlot +
+                                    (canFinishS1 ? (std::min<XrDuration>)(1'000'000, reservation.period / 4) : 0);
+                                if (staged && now < expires && (!probeExpiredS1 || canFinishS1)) {
+                                    auto status = m_frameGeneration->copyStatus(transaction, role);
+                                    // S1 and an early 3x S2 can each use their own copy
+                                    // event. Stop budgeting at S2 (B at 2x). Never wait
+                                    // on a later role inside S1 or borrow from B for S2.
+                                    const auto latestStart =
+                                        (std::min)(halfSlot, transaction.slots.targets[1] - 1'000'000);
+                                    bool waited{};
+                                    if (status == VDXRFG_E_BUSY && !probeExpiredS1 && slot == due &&
+                                        (admissionOpened || contextLease.owns_lock()) &&
+                                        ovrTimeToXrTime(ovr_GetTimeInSeconds()) < latestStart) {
+                                        // Replace the ordinary wait through the next target
+                                        // with at most one 1 ms request on the worker's own
+                                        // copy. No producer lock acquisition or second wait.
+                                        if (admissionOpened && contextLease.owns_lock())
+                                            contextLease.unlock();
+                                        copyWaitEnter = timingNow(traceGroup);
+                                        status = m_frameGeneration->waitForCopy(transaction, role, 1);
+                                        copyWaitReturn = timingNow(traceGroup);
+                                        waited = true;
+                                    }
+                                    if (status != VDXRFG_E_BUSY) {
+                                        CHECK_HRCMD(status);
+                                        if ((!canFinishS1 && !waited) ||
+                                            ovrTimeToXrTime(ovr_GetTimeInSeconds()) < expires) {
+                                            contentSlot = due;
+                                            recoveredCopyReady = true;
+                                            replayPreviousReal = false;
+                                        }
+                                    }
+                                }
+                                if (!recoveredCopyReady) {
+                                    replayPreviousReal = lastSyntheticSlot == cycles;
+                                    replayLateSynthetic = !replayPreviousReal;
+                                }
+                            }
                         } else if (cycles == 3 && now >= transaction.slots.targets[1] &&
                                    preparedImages[static_cast<unsigned>(FrameGenerationRole::synthetic2)] >= 0 &&
                                    receiptCopyReady(FrameGenerationRole::synthetic2)) {
@@ -1706,8 +1989,10 @@ namespace virtualdesktop_openxr {
                     // retirement, independently of this per-image readiness.
                     const auto currentCopyRole =
                         generated ? transaction.slots.roles[contentSlot] : FrameGenerationRole::real;
+                    const bool pacingReplay = replayLateSynthetic || replayPreviousReal;
                     bool independentPresentation =
-                        hasGpuOutput && m_deliveryTransport && admissionOpened && receiptCopyReady(currentCopyRole);
+                        pacingReplay || (hasGpuOutput && m_deliveryTransport && admissionOpened &&
+                                         (recoveredCopyReady || receiptCopyReady(currentCopyRole)));
                     if (independentPresentation) {
                         if (contextLease.owns_lock()) {
                             contextLease.unlock();
@@ -1723,16 +2008,29 @@ namespace virtualdesktop_openxr {
                     FrameGenerationRole selectedRole = FrameGenerationRole::real;
                     bool repeatedSynthetic{};
                     bool selectedCopyObserved = independentPresentation;
-                    double copyWaitEnter{}, copyWaitReturn{}, commitEnter{}, commitReturn{};
+                    double commitEnter{}, commitReturn{};
                     int commitResult{};
-                    if (hasGpuOutput) {
+                    if (pacingReplay) {
+                        if (replayPreviousReal) {
+                            layer = retainedStereo.layer;
+                        } else {
+                            contentSlot = lastSyntheticSlot;
+                            selectedRole = transaction.slots.roles[contentSlot];
+                            repeatedSynthetic = true;
+                            layer = lastSyntheticLayer;
+                        }
+                        pointers[layerCount++] = &layer.Header;
+                        noteRetainedPresentationMiss();
+                    } else if (hasGpuOutput) {
                         auto role = generated ? transaction.slots.roles[contentSlot] : FrameGenerationRole::real;
                         // Keep each image's original fraction. Recovery can use
                         // a later prepared image or repeat a qualified current-
                         // group image; an already-presented B stays absorbing.
                         if (generated && slot < cycles - 1) {
-                            copyWaitEnter = timingNow(traceGroup);
-                            bool copyCompleted{}, copyStopping{};
+                            if (!copyWaitEnter)
+                                copyWaitEnter = timingNow(traceGroup);
+                            bool copyCompleted = recoveredCopyReady;
+                            bool copyStopping{};
                             const auto advancePreparedContent = [&] {
                                 if (!recoverReadyContent || cycles != 3 || contentSlot != 0 ||
                                     preparedImages[static_cast<unsigned>(FrameGenerationRole::synthetic2)] < 0)
@@ -1750,7 +2048,7 @@ namespace virtualdesktop_openxr {
                                 role = FrameGenerationRole::synthetic2;
                                 return true;
                             };
-                            while (true) {
+                            while (!recoveredCopyReady) {
                                 advancePreparedContent();
                                 // Wait only for a queued, source-ready local
                                 // copy, up to the next ORIGINAL content target.
@@ -1903,7 +2201,8 @@ namespace virtualdesktop_openxr {
                                 selectedCopyObserved = true;
                                 copyObserved[static_cast<unsigned>(role)] = timingNow(traceGroup);
                             }
-                            copyWaitReturn = timingNow(traceGroup);
+                            if (!copyWaitReturn)
+                                copyWaitReturn = timingNow(traceGroup);
                         }
                         selectedRole = role;
                         const unsigned index = static_cast<unsigned>(role);
@@ -1965,10 +2264,14 @@ namespace virtualdesktop_openxr {
                         }
                     }
                     ovrViewScaleDesc scale{};
-                    scale.HmdToEyePose[0] = m_cachedEyeInfo[0].HmdToEyePose;
-                    scale.HmdToEyePose[1] = m_cachedEyeInfo[1].HmdToEyePose;
-                    scale.HmdSpaceToWorldScaleInMeters = 1.f;
-                    if (!slot || recoverExpiredSlots) {
+                    if (replayPreviousReal)
+                        scale = retainedStereo.scale;
+                    else {
+                        scale.HmdToEyePose[0] = m_cachedEyeInfo[0].HmdToEyePose;
+                        scale.HmdToEyePose[1] = m_cachedEyeInfo[1].HmdToEyePose;
+                        scale.HmdSpaceToWorldScaleInMeters = 1.f;
+                    }
+                    if (!pacingReplay && (!slot || recoverExpiredSlots)) {
                         openAdmission();
                     }
                     // Copy settlement can make a previously pending image
@@ -1982,98 +2285,122 @@ namespace virtualdesktop_openxr {
                         contextLease.unlock();
                         independentPresentation = true;
                     }
-                    validateReceiptHandoff(selectedRole, repeatedSynthetic);
+                    if (!replayPreviousReal)
+                        validateReceiptHandoff(selectedRole, repeatedSynthetic);
                     if (lastRolePresentationOnly)
                         independentPresentation = !contextLease.owns_lock();
                     const auto selectedContentSlot =
                         selectedRole == FrameGenerationRole::real ? cycles - 1 : contentSlot;
-                    const auto endEnter = timingNow(timing.enabled);
-                    const auto result =
-                        endSubmissionFrame(m_ovrSession,
-                                           nativeId,
-                                           &scale,
-                                           pointers.data(),
-                                           layerCount,
-                                           hasGpuOutput ? transaction.ticket.current_serial : sourceSerial,
-                                           selectedRole);
-                    const auto endReturn = timingNow(timing.enabled);
-                    TraceLoggingWrite(log::g_traceProvider,
-                                      "FG_Present",
-                                      TLArg(nativeId, "NativeId"),
-                                      TLArg(transaction.ticket.current_serial, "Serial"),
-                                      TLArg(slot, "Slot"),
-                                      TLArg(selectedContentSlot, "ContentSlot"),
-                                      TLArg(cycles, "Slots"),
-                                      TLArg(skipExpiredThree ? cycles - 1 : 0u, "ExpiredClosedSlotsSkipped"),
-                                      TLArg(layerCount, "LayerCount"),
-                                      TLArg(hasHud, "CapturedHud"),
-                                      TLArg(generated && slot < cycles - 1, "Synthetic"),
-                                      TLArg(repeatedSynthetic, "SyntheticRepeat"),
-                                      TLArg(!generated && slot < cycles - 1, "PaddingRepeat"),
-                                      TLArg(static_cast<int>(result), "Result"));
+                    const auto handoffSerial = replayPreviousReal ? retainedStereo.serial
+                                               : hasGpuOutput     ? transaction.ticket.current_serial
+                                                                  : sourceSerial;
+                    if (traceTicket && slot < cycles - 1)
+                        sampleDeadlineFences();
+                    const auto endEnter = timingNow(timing.enabled || m_autoFgEnabled);
+                    const auto result = endSubmissionFrame(
+                        m_ovrSession, nativeId, &scale, pointers.data(), layerCount, handoffSerial, selectedRole);
+                    const auto endReturn = timingNow(timing.enabled || m_autoFgEnabled);
+                    if (m_autoFgEnabled) {
+                        const bool expected = selectedContentSlot == slot && !repeatedSynthetic && !replayPreviousReal;
+                        if (traceTicket && slot < cycles - 1 && expected && result == ovrSuccess &&
+                            selectedRole == transaction.slots.roles[slot]) {
+                            deadlineTrace->handoffs[slot] = {
+                                endEnter, endReturn, copyObserved[static_cast<unsigned>(selectedRole)]};
+                        }
+                        if (takeAutoFgSourceRecheck(recheckSourceAfterTarget, firstTarget, endReturn))
+                            observeAutoSource(endReturn);
+                        autoEnds[autoEndCount++] = {endReturn,
+                                                    xrTimeToOvrTime(reservedTarget),
+                                                    autoSdkMs + (endReturn - endEnter) * 1000.,
+                                                    handoffSerial,
+                                                    static_cast<unsigned>(selectedRole),
+                                                    slot,
+                                                    expected,
+                                                    result == ovrSuccess,
+                                                    selectedRole == FrameGenerationRole::real && !replayPreviousReal,
+                                                    repeatedSynthetic || replayPreviousReal,
+                                                    autoReadyS1};
+                    }
+                    TraceLoggingWrite(
+                        log::g_traceProvider,
+                        "FG_Present",
+                        TLArg(nativeId, "NativeId"),
+                        TLArg(replayPreviousReal ? retainedStereo.serial : transaction.ticket.current_serial, "Serial"),
+                        TLArg(slot, "Slot"),
+                        TLArg(selectedContentSlot, "ContentSlot"),
+                        TLArg(cycles, "Slots"),
+                        TLArg(skipExpiredThree ? cycles - 1 : 0u, "ExpiredClosedSlotsSkipped"),
+                        TLArg(layerCount, "LayerCount"),
+                        TLArg(hasHud, "CapturedHud"),
+                        TLArg(selectedRole != FrameGenerationRole::real, "Synthetic"),
+                        TLArg(repeatedSynthetic, "SyntheticRepeat"),
+                        TLArg(selectedRole == FrameGenerationRole::real && slot < cycles - 1, "PaddingRepeat"),
+                        TLArg(static_cast<int>(result), "Result"));
                     if (timing.enabled && traceGroup) {
                         const auto role = static_cast<unsigned>(selectedRole);
                         const auto requestedRole =
                             slot < transaction.slots.count ? static_cast<unsigned>(transaction.slots.roles[slot]) : 2u;
-                        const int64_t target =
-                            reservation.valid ? reservation.firstTarget + slot * reservation.period : 0;
+                        const int64_t target = reservation.valid ? reservedTarget : 0;
+                        const int64_t contentTarget = replayPreviousReal ? retainedStereo.contentTarget
+                                                      : selectedRole == FrameGenerationRole::real
+                                                          ? reservation.currentTarget
+                                                          : transaction.slots.targets[selectedContentSlot];
                         const float fraction =
                             selectedRole == FrameGenerationRole::real ? 1.f : transaction.slots.fractions[contentSlot];
-                        TraceLoggingWrite(log::g_traceProvider,
-                                          "FG_NativeTiming",
-                                          TLArg(nativeId, "NativeId"),
-                                          TLArg(reservation.nativeId, "ReservedNativeId"),
-                                          TLArg(transaction.ticket.current_serial, "Serial"),
-                                          TLArg(slot, "Slot"),
-                                          TLArg(selectedContentSlot, "ContentSlot"),
-                                          TLArg(cycles, "Slots"),
-                                          TLArg(role, "Role"),
-                                          TLArg(requestedRole, "RequestedRole"),
-                                          TLArg(fraction, "Fraction"),
-                                          TLArg(target, "ReservedPhotonTarget"),
-                                          TLArg(selectedRole == FrameGenerationRole::real
-                                                    ? reservation.currentTarget
-                                                    : transaction.slots.targets[selectedContentSlot],
-                                                "ContentPhotonTarget"),
-                                          TLArg(selectedRole == FrameGenerationRole::real
-                                                    ? reservation.currentTarget
-                                                    : transaction.slots.synthesisTime(selectedContentSlot),
-                                                "SynthesisSampleTime"),
-                                          TLArg(reservation.period, "NativePeriod"),
-                                          TLArg(timing.waitEnter, "WaitEnter"),
-                                          TLArg(timing.waitReturn, "WaitReturn"),
-                                          TLArg(timing.waitResult, "WaitResult"),
-                                          TLArg(timing.waitAttempts, "WaitAttempts"),
-                                          TLArg(timing.predictionBefore, "PredictionBeforeWait"),
-                                          TLArg(timing.predictionAfter, "PredictionAfterWait"),
-                                          TLArg(timing.beginLeaseEnter, "BeginLeaseEnter"),
-                                          TLArg(timing.beginLeaseAcquired, "BeginLeaseAcquired"),
-                                          TLArg(timing.beginEnter, "BeginEnter"),
-                                          TLArg(timing.beginReturn, "BeginReturn"),
-                                          TLArg(timing.beginResult, "BeginResult"),
-                                          TLArg(leaseEnter, "PresentLeaseEnter"),
-                                          TLArg(leaseAcquired, "PresentLeaseAcquired"),
-                                          TLArg(independentPresentation, "IndependentPresentation"),
-                                          TLArg(readyEnter[role], "ReadyWaitEnter"),
-                                          TLArg(readyReturn[role], "ReadyWaitReturn"),
-                                          TLArg(readyEnter[requestedRole], "RequestedReadyWaitEnter"),
-                                          TLArg(readyReturn[requestedRole], "RequestedReadyWaitReturn"),
-                                          TLArg(copyQueued[role], "CopyQueued"),
-                                          TLArg(copyObserved[role], "CopyObservedComplete"),
-                                          TLArg(copyWaitEnter, "CopyWaitEnter"),
-                                          TLArg(copyWaitReturn, "CopyWaitReturn"),
-                                          TLArg(commitEnter, "CommitEnter"),
-                                          TLArg(commitReturn, "CommitReturn"),
-                                          TLArg(commitResult, "CommitResult"),
-                                          TLArg(endEnter, "EndEnter"),
-                                          TLArg(endReturn, "EndReturn"),
-                                          TLArg(static_cast<int>(result), "EndResult"));
+                        TraceLoggingWrite(
+                            log::g_traceProvider,
+                            "FG_NativeTiming",
+                            TLArg(nativeId, "NativeId"),
+                            TLArg(reservation.nativeId, "ReservedNativeId"),
+                            TLArg(replayPreviousReal ? retainedStereo.serial : transaction.ticket.current_serial,
+                                  "Serial"),
+                            TLArg(slot, "Slot"),
+                            TLArg(selectedContentSlot, "ContentSlot"),
+                            TLArg(cycles, "Slots"),
+                            TLArg(role, "Role"),
+                            TLArg(requestedRole, "RequestedRole"),
+                            TLArg(fraction, "Fraction"),
+                            TLArg(target, "ReservedPhotonTarget"),
+                            TLArg(contentTarget, "ContentPhotonTarget"),
+                            TLArg(selectedRole == FrameGenerationRole::real
+                                      ? contentTarget
+                                      : transaction.slots.synthesisTime(selectedContentSlot),
+                                  "SynthesisSampleTime"),
+                            TLArg(reservation.period, "NativePeriod"),
+                            TLArg(timing.waitEnter, "WaitEnter"),
+                            TLArg(timing.waitReturn, "WaitReturn"),
+                            TLArg(timing.waitResult, "WaitResult"),
+                            TLArg(timing.waitAttempts, "WaitAttempts"),
+                            TLArg(timing.predictionBefore, "PredictionBeforeWait"),
+                            TLArg(timing.predictionAfter, "PredictionAfterWait"),
+                            TLArg(timing.beginLeaseEnter, "BeginLeaseEnter"),
+                            TLArg(timing.beginLeaseAcquired, "BeginLeaseAcquired"),
+                            TLArg(timing.beginEnter, "BeginEnter"),
+                            TLArg(timing.beginReturn, "BeginReturn"),
+                            TLArg(timing.beginResult, "BeginResult"),
+                            TLArg(leaseEnter, "PresentLeaseEnter"),
+                            TLArg(leaseAcquired, "PresentLeaseAcquired"),
+                            TLArg(independentPresentation, "IndependentPresentation"),
+                            TLArg(readyEnter[role], "ReadyWaitEnter"),
+                            TLArg(readyReturn[role], "ReadyWaitReturn"),
+                            TLArg(readyEnter[requestedRole], "RequestedReadyWaitEnter"),
+                            TLArg(readyReturn[requestedRole], "RequestedReadyWaitReturn"),
+                            TLArg(pacingReplay ? 0. : copyQueued[role], "CopyQueued"),
+                            TLArg(pacingReplay ? 0. : copyObserved[role], "CopyObservedComplete"),
+                            TLArg(copyWaitEnter, "CopyWaitEnter"),
+                            TLArg(copyWaitReturn, "CopyWaitReturn"),
+                            TLArg(commitEnter, "CommitEnter"),
+                            TLArg(commitReturn, "CommitReturn"),
+                            TLArg(commitResult, "CommitResult"),
+                            TLArg(endEnter, "EndEnter"),
+                            TLArg(endReturn, "EndReturn"),
+                            TLArg(static_cast<int>(result), "EndResult"));
                     }
                     // An attempted cycle is never reused, including End failure.
                     ++nativeId;
                     begun = false;
                     CHECK_OVRCMD(result);
-                    if (retainReal && selectedRole == FrameGenerationRole::real && committedReal &&
+                    if (retainReal && selectedRole == FrameGenerationRole::real && committedReal && !pacingReplay &&
                         !completedStereo.serial) {
                         const auto bank = transaction.ticket.bank;
                         completedStereo = {layer,
@@ -2083,34 +2410,167 @@ namespace virtualdesktop_openxr {
                                            transaction.ownerGeneration,
                                            transaction.ticket.generation,
                                            reservation.historyEpoch,
+                                           reservation.currentTarget,
+                                           result == ovrSuccess,
                                            bank,
                                            preparedImages[static_cast<unsigned>(FrameGenerationRole::real)],
                                            hasDepth ? m_fgDepthPresentationBanks[bank].output.lastCommittedIndex : -1};
                     }
+                    if (completedStereo.serial && slot + 1 == cycles && result == ovrSuccess)
+                        completedStereo.realEndReturn = endReturn;
                     if (recoverReadyContent && slot + 1 == cycles - 1) {
                         // Only B remains. An abandoned, unqueued synthetic
                         // cannot hold admission; full output readiness and
                         // retirement of every queued copy still apply.
                         firstUsefulSlot = cycles - 1;
                     }
-                    if (recoverReadyContent && hasGpuOutput) {
+                    if ((recoverReadyContent || autoFrameGroup) && hasGpuOutput && !pacingReplay) {
                         if (selectedRole == FrameGenerationRole::real) {
                             realPresented = true;
                         } else {
                             lastSyntheticSlot = contentSlot;
                             lastSyntheticLayer = layer;
+                            lastSyntheticVisible = result == ovrSuccess;
                         }
                     }
                     // Output can finish during End, including repeated B.
                     // Reopen under the same ownership predicate before another
                     // blocking Begin can strand the next producer until retire.
-                    openAdmission();
+                    // A pacing replay may run without the producer lease even when
+                    // admission is closed. The next normal slot owns that decision.
+                    if (!pacingReplay)
+                        openAdmission();
                     if (contextLease.owns_lock()) {
                         contextLease.unlock();
                     }
                 }
                 if (contextLease.owns_lock()) {
                     contextLease.unlock();
+                }
+                if (deadlineTrace) {
+                    if (traceTicket)
+                        sampleDeadlineFences();
+                    // Recovery can skip original slots or submit different content.
+                    for (unsigned slot = 0; slot < cycles - 1; ++slot) {
+                        const auto target = reservation.firstTarget + slot * reservation.period;
+                        const auto deadline = xrTimeToOvrTime(target);
+                        const auto& trace = *deadlineTrace;
+                        const auto& synthetic =
+                            slot == 0 && transaction.firstSynthetic.fence ? trace.firstSynthetic : trace.fullOutput;
+                        const auto& handoff = trace.handoffs[slot];
+                        AutoFgDeadlineWitness copy;
+                        if (handoff.copyReady > 0)
+                            copy.observe(handoff.copyReady, handoff.copyReady, true);
+                        const auto attribution = classifyAutoFgDeadline(deadline,
+                                                                        trace.source,
+                                                                        trace.flowInput,
+                                                                        trace.flow,
+                                                                        synthetic,
+                                                                        copy,
+                                                                        handoff.entry,
+                                                                        handoff.returned,
+                                                                        handoff.entry > 0);
+                        TraceLoggingWrite(log::g_traceProvider,
+                                          "FG_AutoDeadline",
+                                          TLArg(reservation.nativeId + slot, "NativeId"),
+                                          TLArg(reservation.historyEpoch, "HistoryEpoch"),
+                                          TLArg(sourceSerial, "Serial"),
+                                          TLArg(traceTicket ? transaction.ticket.previous_serial : 0, "PreviousSerial"),
+                                          TLArg(traceTicket ? transaction.ticket.generation : 0, "TicketGeneration"),
+                                          TLArg(traceTicket ? transaction.ticket.token : 0, "Ticket"),
+                                          TLArg(reservation.autoMode, "Multiplier"),
+                                          TLArg(slot, "Slot"),
+                                          TLArg(target, "Target"),
+                                          TLArg(static_cast<unsigned>(attribution), "Attribution"),
+                                          TLArg(static_cast<unsigned>(trace.source.at(deadline)), "Source"),
+                                          TLArg(static_cast<unsigned>(trace.flowInput.at(deadline)), "FlowInput"),
+                                          TLArg(static_cast<unsigned>(trace.flow.at(deadline)), "Flow"),
+                                          TLArg(static_cast<unsigned>(synthetic.at(deadline)), "Synthesis"),
+                                          TLArg(static_cast<unsigned>(copy.at(deadline)), "Copy"),
+                                          TLArg(handoff.entry, "EndEnter"),
+                                          TLArg(handoff.returned, "EndReturn"));
+                    }
+                }
+                if (autoMeasurements && autoEndCount) {
+                    const auto currentNativeFence =
+                        NativePrimeFenceSample::from(reservation, autoEnds[0], autoEndCount);
+                    const auto capacity = m_autoFgMaxMode.load();
+                    if (capacity != governorCapacity) {
+                        governorCapacity = capacity;
+                        autoGovernor = vdxr::auto_fg::Governor(static_cast<int>(capacity));
+                    }
+                    const bool operational = reservation.autoMode == 1 || hasGpuOutput;
+                    if (const auto window = autoMeasurements->group(
+                            reservation, autoEnds, autoEndCount, transaction.ticket.prime, operational, autoSource)) {
+                        auto fenceStatus = vdxr::auto_fg::NativePrimeFence::Unchecked;
+                        uint64_t fenceCompleted{};
+                        double priorFenceAgeMs = vdxr::auto_fg::Unknown;
+                        const auto checkFence = [&] {
+                            // The early producer signal is available only for the separate D3D11 submission device.
+                            if (!reservation.nativeAppFenceDomain)
+                                return fenceStatus = vdxr::auto_fg::NativePrimeFence::Unsupported;
+                            const auto domain = reinterpret_cast<uintptr_t>(m_d3d11Fence.Get());
+                            const double now = ovr_GetTimeInSeconds();
+                            if (priorNativeFence.value)
+                                priorFenceAgeMs = (now - priorNativeFence.issued) * 1000.;
+                            fenceStatus =
+                                priorNativeFence.check(currentNativeFence, now, window->distinctHz, domain, [&] {
+                                    return fenceCompleted = m_d3d11Fence->GetCompletedValue();
+                                });
+                            return fenceStatus;
+                        };
+                        const auto decision = autoGovernor.observe(
+                            *window, window->nativeTrialWitness, window->unchangedVisiblePause, checkFence);
+                        if (traceGroup && window->measuredGroups) {
+                            TraceLoggingWrite(log::g_traceProvider,
+                                              "FG_AutoWindow",
+                                              TLArg(window->epoch, "Epoch"),
+                                              TLArg(window->endSeconds, "EndSeconds"),
+                                              TLArg(window->durationSeconds, "DurationSeconds"),
+                                              TLArg(window->mode, "ActualMode"),
+                                              TLArg(autoGovernor.stableMode(), "StableMode"),
+                                              TLArg(decision.mode, "NextMode"),
+                                              TLArg(static_cast<unsigned>(decision.action), "Action"),
+                                              TLArg(decision.reason, "Reason"),
+                                              TLArg(window->nrEnabled, "NrEnabled"),
+                                              TLArg(window->refreshHz, "RefreshHz"),
+                                              TLArg(window->distinctHz, "DistinctHz"),
+                                              TLArg(window->p99GapMs, "P99GapMs"),
+                                              TLArg(window->repeatFraction, "RepeatFraction"),
+                                              TLArg(window->missedFraction, "MissedFraction"),
+                                              TLArg(window->p95RealAgeMs, "P95RealAgeMs"),
+                                              TLArg(window->measuredGroups, "Groups"),
+                                              TLArg(window->gpuSamples, "GpuSamples"),
+                                              TLArg(window->appCpuP75Ms, "AppCpuP75Ms"),
+                                              TLArg(window->appGpuP75Ms, "AppGpuP75Ms"),
+                                              TLArg(window->nativeTrialWitness, "NativeTrialWitness"),
+                                              TLArg(static_cast<unsigned>(fenceStatus), "NativePrimeFence"),
+                                              TLArg(priorNativeFence.value, "PriorFenceValue"),
+                                              TLArg(fenceCompleted, "FenceCompleted"),
+                                              TLArg(priorFenceAgeMs, "PriorFenceAgeMs"),
+                                              TLArg(window->steady, "Steady"),
+                                              TLArg(window->runtimeCadenceOk, "RuntimeCadenceOk"),
+                                              TLArg(window->appLimited, "AppLimited"),
+                                              TLArg(window->gpuHeadroomOk, "GpuHeadroomOk"),
+                                              TLArg(window->currentGpuBudgetOk, "CurrentGpuBudgetOk"),
+                                              TLArg(window->slotDeadlinesOk, "SlotDeadlinesOk"),
+                                              TLArg(window->workerDeadlinesOk, "WorkerDeadlinesOk"),
+                                              TLArg(window->qualityOk, "QualityOk"),
+                                              TLArg(window->sourceLate, "SourceLate"));
+                        }
+                        if (m_autoFgNextMode.exchange(static_cast<uint32_t>(decision.mode)) !=
+                            static_cast<uint32_t>(decision.mode)) {
+                            TraceLoggingWrite(log::g_traceProvider,
+                                              "FG_AutoDecision",
+                                              TLArg(window->mode, "PreviousMode"),
+                                              TLArg(decision.mode, "NextMode"),
+                                              TLArg(window->distinctHz, "DistinctHz"),
+                                              TLArg(window->p99GapMs, "P99GapMs"),
+                                              TLArg(window->missedFraction, "MissedFraction"),
+                                              TLArg(decision.reason, "Reason"));
+                        }
+                    }
+                    priorNativeFence = currentNativeFence;
                 }
                 if (transaction.ticket.token) {
                     if (deferredReal && hasDepth) {
@@ -2194,10 +2654,15 @@ namespace virtualdesktop_openxr {
                 ownedLayers.clear();
                 {
                     std::unique_lock lock(m_asyncSubmissionMutex);
+                    afterNativeGroup = reservation.autoMode == 1 && matchingReservation && cycles == 1 &&
+                                       reservation.shouldRender && sourceSerial && !hasGpuOutput;
                     m_fgActiveSubmission = m_fgActiveOwnedPixels = false;
                     if (m_fgProducerFenceEvent)
                         CHECK_MSG(SetEvent(m_fgProducerFenceEvent.get()), "FG producer retirement wake failed");
-                    m_asyncSubmissionReady = m_layersForAsyncSubmission.empty();
+                    // An ordinary input already holds admission closed while active.
+                    // Keep it closed until the next native Begin publishes capacity.
+                    m_asyncSubmissionReady =
+                        m_layersForAsyncSubmission.empty() && !(afterNativeGroup && m_autoFgNextMode.load() == 1);
                     m_asyncSubmissionCondVar.notify_all();
                 }
             }

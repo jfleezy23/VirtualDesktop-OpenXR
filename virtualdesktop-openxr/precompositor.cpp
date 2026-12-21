@@ -516,7 +516,8 @@ namespace virtualdesktop_openxr {
             Swapchain& input = *(Swapchain*)depth[eye]->swapchain;
             const auto& sourceRect = depth[eye]->imageRect;
             const auto& destinationRect = layer.Viewport[eye];
-            const bool captureDepth = m_frameGenerationMode && m_precompositor.isFirstProjectionLayer;
+            const bool captureDepth =
+                m_frameGenerationMode && m_fgBegunReservation.autoMode != 1 && m_precompositor.isFirstProjectionLayer;
             const auto encoding =
                 reencode ? depthEncodingTransform(*depthMetadata[eye], layer.ProjectionDesc) : DepthEncodingTransform{};
             ovrTextureSwapChainDesc colorDesc{};

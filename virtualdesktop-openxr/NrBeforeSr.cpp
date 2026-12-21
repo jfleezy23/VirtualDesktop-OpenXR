@@ -8,6 +8,7 @@
 #include "NrBeforeSrRecording.h"
 #include "NrBeforeSrStereo.h"
 #include "log.h"
+#include "nr_model_weights.h"
 
 #include <array>
 #include <atomic>
@@ -243,11 +244,13 @@ namespace virtualdesktop_openxr::nr_before_sr {
                 m_frameHistory.reset();
             }
 
-            std::optional<ModelAppearance> endFrame(bool stereoProjection) noexcept {
+            std::optional<ModelAppearance> endFrame(bool stereoProjection,
+                                                    BeforeSrFrameObservation& observation) noexcept {
                 std::unique_lock lock(m_modelMutex);
+                observation.enabled = m_frameEnabled;
                 if (!m_active)
                     return {};
-                const bool valid = m_stereo.complete(stereoProjection);
+                const bool valid = m_stereo.complete(stereoProjection, &observation.inputs);
                 const unsigned recorded = m_stereo.modelsRecorded();
                 if (!valid || recorded != 2) {
                     for (auto& feature : m_features)
@@ -258,7 +261,12 @@ namespace virtualdesktop_openxr::nr_before_sr {
                                   TLArg(m_stereo.epoch(), "FrameEpoch"),
                                   TLArg(stereoProjection, "StereoProjection"),
                                   TLArg(valid, "CompletePair"),
-                                  TLArg(recorded, "ModelsRecorded"));
+                                  TLArg(recorded, "ModelsRecorded"),
+                                  TLArg(observation.enabled, "BeforeSrEnabled"),
+                                  TLArg(observation.inputs[0].width, "Input0Width"),
+                                  TLArg(observation.inputs[0].height, "Input0Height"),
+                                  TLArg(observation.inputs[1].width, "Input1Width"),
+                                  TLArg(observation.inputs[1].height, "Input1Height"));
                 if (valid && recorded == 2)
                     return m_frameAppearance;
                 return {};
@@ -416,6 +424,7 @@ namespace virtualdesktop_openxr::nr_before_sr {
                 }
                 receipt.view.output = frame.output.active;
                 receipt.view.sdkThread = sdkThread;
+                receipt.view.input = {frame.color.active.width, frame.color.active.height};
                 if (!m_stereo.canApply(feature->generation, frame.output.active, sdkThread))
                     return;
                 m_sdkThread = sdkThread;
@@ -690,8 +699,10 @@ namespace virtualdesktop_openxr::nr_before_sr {
                 // The bank was retired before selection. Its recording owners retain the map
                 // through fence completion and allocator reset, including when the history is invalidated.
                 if (newHistory &&
-                    (!history.createParameters.acquire(m_model) || !history.evaluateParameters.acquire(m_model)))
+                    (!history.createParameters.acquire(m_model) || !history.evaluateParameters.acquire(m_model))) {
+                    rejectModel("capability parameters");
                     return false;
+                }
                 ConfigureModelEvaluate(*history.evaluateParameters.get(),
                                        frame,
                                        owner->scratch->modelInput(),
@@ -708,23 +719,27 @@ namespace virtualdesktop_openxr::nr_before_sr {
                 // Restore the real pre-call PSO now, even if recording exits through a failure.
                 auto restoreHostPipeline = RestorePipelineOnExit(list, owner->hostPipeline.Get());
                 if (newHistory) {
+                    ConfigureModelCreate(*history.createParameters.get(), extent);
+                    const auto created = m_model.createNrFeature(list, history.createParameters.get());
+                    if (!created) {
+                        rejectModel("feature creation");
+                        return false;
+                    }
+                    history.handle = created;
                     history.release = m_model.release;
                     history.extent = extent;
-                    ConfigureModelCreate(*history.createParameters.get(), extent);
-                    if (NVSDK_NGX_FAILED(m_model.create(
-                            list, NVSDK_NGX_Feature_Reserved18, history.createParameters.get(), &history.handle)) ||
-                        !history.handle)
-                        return false;
                 }
                 if (!owner->color->encode(list, *owner->scratch, frame.preExposure))
                     return false;
 
-                if (NVSDK_NGX_FAILED(
-                        m_model.evaluate(list, history.handle, history.evaluateParameters.get(), nullptr)) ||
-                    !owner->color->resolve(list, *owner->scratch, frame.preExposure)) {
+                const auto evaluation =
+                    m_model.evaluate(list, history.handle, history.evaluateParameters.get(), nullptr);
+                if (NVSDK_NGX_FAILED(evaluation) || !owner->color->resolve(list, *owner->scratch, frame.preExposure)) {
                     owner->color->recover(list, *owner->scratch);
                     bank.history.reset();
                     bank.resetPending = true;
+                    if (NVSDK_NGX_FAILED(evaluation))
+                        rejectModel("evaluation");
                     return false;
                 }
 
@@ -737,6 +752,13 @@ namespace virtualdesktop_openxr::nr_before_sr {
                 bank.resetPending = false;
                 color = {feature.parameters, frame.color, owner->scratch->resolvedColor()};
                 return color.resolved != nullptr;
+            }
+
+            void rejectModel(const char* stage) {
+                // Keep hooks and the recording ledger active until already-recorded app lists retire.
+                m_modelUnavailable = true;
+                TraceLoggingWrite(g_traceProvider, "BeforeSrModelRejected", TraceLoggingString(stage, "Stage"));
+                log::Log("Before-DLSS NR: failed at %s. Continuing with native DLSS.\n", stage);
             }
 
             DeviceBinding m_binding;
@@ -775,13 +797,16 @@ namespace virtualdesktop_openxr::nr_before_sr {
             return {};
         std::lock_guard startLock(g_startMutex);
         auto* existing = g_controller.load(std::memory_order_acquire);
-        if (HubrisDisabledDlss()) {
+        const bool compositorFp8 = useCompositorFp8Weights();
+        if (compositorFp8 || HubrisDisabledDlss()) {
             const bool retained = existing && existing->ownsPlacementOnRestart();
             const auto deviceId = Identity(device);
             const bool directQueue = deviceId && queue && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
                                      DeviceIdentity(queue) == deviceId;
             if (retained)
                 log::Log("Before-DLSS NR: restart Hubris to use compositor NR after disabling native DLSS.\n");
+            else if (compositorFp8)
+                log::Log("Before-DLSS NR: Two-pass FP8 uses compositor NR.\n");
             else
                 log::Log("Before-DLSS NR: native DLSS is disabled in Hubris. Using compositor NR.\n");
             return {false, retained, directQueue};
@@ -835,8 +860,15 @@ namespace virtualdesktop_openxr::nr_before_sr {
     }
 
     std::optional<ModelAppearance> EndBeforeSrFrame(bool stereoProjection) noexcept {
+        BeforeSrFrameObservation observation;
+        return EndBeforeSrFrame(stereoProjection, observation);
+    }
+
+    std::optional<ModelAppearance> EndBeforeSrFrame(bool stereoProjection,
+                                                    BeforeSrFrameObservation& observation) noexcept {
+        observation = {};
         if (auto* controller = g_controller.load(std::memory_order_acquire))
-            return controller->endFrame(stereoProjection);
+            return controller->endFrame(stereoProjection, observation);
         return {};
     }
 } // namespace virtualdesktop_openxr::nr_before_sr

@@ -102,9 +102,15 @@ namespace virtualdesktop_openxr {
         // Resource pointer reuse alone must never reproduce this identity.
         uint64_t contentEpoch{};
         bool nrEnabled{}; // NR state of this finalized projection.
+        bool observeAutoDeadline{};
         vdxrfg::pair_capture::Entry entry{};
         int64_t time{}, period{};
         FrameGenerationSlotPlan slots;
+    };
+
+    struct FrameGenerationDeadlineFence {
+        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+        uint64_t value{};
     };
 
     struct OwnedFrameTransaction {
@@ -112,6 +118,11 @@ namespace virtualdesktop_openxr {
         FrameGenerationSlotPlan slots;
         uint64_t consumerValue{};
         uint64_t ownerGeneration{};
+        // The FG context owns this GPU input fence through ticket retirement.
+        ID3D12Fence* producerFence{};
+        uint64_t producerValue{};
+        // Diagnostic references owned by this ticket through submission.
+        FrameGenerationDeadlineFence flowInput, flowDone, firstSynthetic, fullOutput;
         std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>, 4> destinations;
         bool nrEnabled{};
     };
@@ -146,6 +157,7 @@ namespace virtualdesktop_openxr {
             ID3D11Device5* deliveryDevice11{};
             ID3D11DeviceContext4* deliveryContext11{};
             uint32_t nvidiaFlowPreset{}; // 0=Medium, 1=Fast, 2=Slow.
+            bool variableCadence{};
         };
 
         // Optional CPU-only receipt of the actual module Submit call. This is
@@ -200,8 +212,15 @@ namespace virtualdesktop_openxr {
                                        bool registerPending = true) noexcept;
         // An active ticket's fully staged current-bank copies may be observed
         // concurrently with opposite-bank capture. Its owner must not copy or
-        // retire that bank concurrently; all other methods remain serialized.
+        // retire that bank concurrently. The presentation worker is the sole
+        // owner of the active bank's copy wait registrations and event until
+        // retirement. Cleanup waits only after joining that worker.
         bool copyReady(const OwnedFrameTransaction& transaction, FrameGenerationRole role) const noexcept;
+        // Only a valid, queued copy can be busy. Invalid ownership and
+        // device loss must not be mistaken for a recoverable missed slot.
+        HRESULT copyStatus(const OwnedFrameTransaction& transaction, FrameGenerationRole role) const noexcept;
+        // Also safe on a pinned, fully staged active bank during opposite-bank
+        // capture. Never run two event waits or retirement concurrently.
         HRESULT waitForCopy(const OwnedFrameTransaction& transaction,
                             FrameGenerationRole role,
                             DWORD timeoutMs) noexcept;

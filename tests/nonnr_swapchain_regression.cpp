@@ -499,6 +499,137 @@ namespace virtualdesktop_openxr {
             desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
             return desc;
         }
+        static void predicatedTransfer(const wchar_t* backendDirectory, bool multisampled) {
+            OpenXrRuntime runtime;
+            runtime.stopRegistryWatcher();
+            initializeBackend(backendDirectory);
+            ComPtr<ID3D11Device> device;
+            ComPtr<ID3D11DeviceContext> context;
+            D3D_FEATURE_LEVEL featureLevel;
+            checkHr(D3D11CreateDevice(nullptr,
+                                      D3D_DRIVER_TYPE_WARP,
+                                      nullptr,
+                                      0,
+                                      nullptr,
+                                      0,
+                                      D3D11_SDK_VERSION,
+                                      &device,
+                                      &featureLevel,
+                                      &context));
+            checkHr(device.As(&runtime.m_ovrSubmissionDevice));
+            checkHr(context.As(&runtime.m_ovrSubmissionContext));
+            runtime.m_d3d11Device = runtime.m_ovrSubmissionDevice;
+            runtime.m_d3d11Context = runtime.m_ovrSubmissionContext;
+            checkHr(runtime.m_ovrSubmissionDevice->CreateDeviceContextState(0,
+                                                                            &featureLevel,
+                                                                            1,
+                                                                            D3D11_SDK_VERSION,
+                                                                            __uuidof(ID3D11Device),
+                                                                            nullptr,
+                                                                            &runtime.m_ovrSubmissionContextState));
+
+            const auto destinationDesc = textureDescription();
+            auto sourceDesc = destinationDesc;
+            sourceDesc.ArraySize = 2;
+            sourceDesc.BindFlags |= D3D11_BIND_RENDER_TARGET;
+            sourceDesc.SampleDesc.Count = multisampled ? 4 : 1;
+            ComPtr<ID3D11Texture2D> source, destination, control, staging;
+            checkHr(device->CreateTexture2D(&sourceDesc, nullptr, &source));
+            D3D11_RENDER_TARGET_VIEW_DESC viewDesc{};
+            viewDesc.Format = sourceDesc.Format;
+            if (multisampled) {
+                viewDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY;
+                viewDesc.Texture2DMSArray.FirstArraySlice = 1;
+                viewDesc.Texture2DMSArray.ArraySize = 1;
+            } else {
+                viewDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+                viewDesc.Texture2DArray.FirstArraySlice = 1;
+                viewDesc.Texture2DArray.ArraySize = 1;
+            }
+            ComPtr<ID3D11RenderTargetView> sourceView;
+            checkHr(device->CreateRenderTargetView(source.Get(), &viewDesc, &sourceView));
+            constexpr float green[4]{0.0f, 1.0f, 0.0f, 1.0f};
+            context->ClearRenderTargetView(sourceView.Get(), green);
+
+            const std::vector<uint8_t> black(destinationDesc.Width * destinationDesc.Height * 4);
+            const D3D11_SUBRESOURCE_DATA initial{black.data(), destinationDesc.Width * 4, 0};
+            checkHr(device->CreateTexture2D(&destinationDesc, &initial, &destination));
+            checkHr(device->CreateTexture2D(&destinationDesc, &initial, &control));
+            auto stagingDesc = destinationDesc;
+            stagingDesc.BindFlags = 0;
+            stagingDesc.Usage = D3D11_USAGE_STAGING;
+            stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            checkHr(device->CreateTexture2D(&stagingDesc, nullptr, &staging));
+            const auto firstPixel = [&](ID3D11Texture2D* texture) {
+                context->CopyResource(staging.Get(), texture);
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                checkHr(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+                std::array<uint8_t, 4> pixel{};
+                std::memcpy(pixel.data(), mapped.pData, pixel.size());
+                context->Unmap(staging.Get(), 0);
+                return pixel;
+            };
+
+            const D3D11_QUERY_DESC queryDesc{D3D11_QUERY_OCCLUSION_PREDICATE, 0};
+            ComPtr<ID3D11Predicate> predicate;
+            checkHr(device->CreatePredicate(&queryDesc, &predicate));
+            context->Begin(predicate.Get());
+            context->End(predicate.Get());
+
+            // The occlusion query contains no draws. FALSE suppresses the application transfer.
+            context->SetPredication(predicate.Get(), FALSE);
+            if (multisampled)
+                context->ResolveSubresource(control.Get(), 0, source.Get(), 1, sourceDesc.Format);
+            else
+                context->CopySubresourceRegion(control.Get(), 0, 0, 0, 0, source.Get(), 1, nullptr);
+            context->SetPredication(nullptr, FALSE);
+            require(firstPixel(control.Get()) == std::array<uint8_t, 4>{0, 0, 0, 0},
+                    "WARP control transfer was not suppressed by application predication");
+
+            ovrCommitCalls = invalidOvrCalls = 0;
+            OvrHooks hooks;
+            OpenXrRuntime::Swapchain chain{};
+            chain.ovrSwapchainLength = 1;
+            chain.lastReleasedIndex = 0;
+            chain.dxgiFormatForSubmission = sourceDesc.Format;
+            chain.xrDesc.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+            chain.xrDesc.arraySize = 2;
+            chain.xrDesc.mipCount = 1;
+            chain.ovrDesc.Type = ovrTexture_2D;
+            chain.ovrDesc.ArraySize = 2;
+            chain.ovrDesc.MipLevels = 1;
+            chain.ovrDesc.SampleCount = sourceDesc.SampleDesc.Count;
+            chain.appSwapchain.ovrSwapchain = token<ovrTextureSwapChain>(0x1000);
+            chain.appSwapchain.images.push_back(source);
+            chain.resolvedSlices.resize(2);
+            chain.resolvedSlices[1].ovrSwapchain = token<ovrTextureSwapChain>(0x2000);
+            chain.resolvedSlices[1].images.push_back(destination);
+            for (const bool usePredicate : {false, true}) {
+                context->UpdateSubresource(destination.Get(), 0, nullptr, black.data(), initial.SysMemPitch, 0);
+                auto* expectedPredicate = usePredicate ? predicate.Get() : nullptr;
+                context->SetPredication(expectedPredicate, FALSE);
+                OpenXrRuntime::SwapchainImageList resolved;
+                runtime.resolveSwapchainImage(chain, 1, resolved);
+                // The normal xrEndFrame scope guard restores the saved application state at frame exit.
+                if (runtime.m_d3d11ContextState) {
+                    runtime.m_d3d11Context->SwapDeviceContextState(runtime.m_d3d11ContextState.Get(), nullptr);
+                    runtime.m_d3d11ContextState.Reset();
+                }
+                ComPtr<ID3D11Predicate> restored;
+                BOOL restoredValue = TRUE;
+                context->GetPredication(&restored, &restoredValue);
+                context->SetPredication(nullptr, FALSE);
+
+                require(restored.Get() == expectedPredicate && restoredValue == FALSE, "Application predicate changed");
+                require(firstPixel(destination.Get()) == std::array<uint8_t, 4>{0, 255, 0, 255},
+                        usePredicate ? "Application predicate suppressed the runtime color transfer"
+                                     : "Unpredicated runtime color transfer failed");
+            }
+            require(ovrCommitCalls == 2 && !invalidOvrCalls, "Each color transfer must commit one valid image");
+            checkHr(device->GetDeviceRemovedReason());
+            std::cout << "PASS: WARP " << (multisampled ? "MSAA resolve" : "slice copy")
+                      << " ignores and preserves application predication\n";
+        }
         static void reverseSlices(const wchar_t* backendDirectory) {
             OpenXrRuntime runtime;
             runtime.stopRegistryWatcher();
@@ -1008,11 +1139,14 @@ int wmain(int argc, wchar_t** argv) {
     try {
         require(argc >= 2,
                 "usage: nonnr_swapchain_regression alias|mip|ovr-length|ovr-create|ovr-replacement OVRNull-directory | "
-                "mutable | stencil | retry | vk-retry");
+                "predicated-copy|predicated-resolve OVRNull-directory | mutable | stencil | retry | vk-retry");
         const std::wstring mode = argv[1];
         if (mode == L"unused-rtvs") {
             require(argc == 3, "RTV fixture requires the OVRNull directory");
             virtualdesktop_openxr::RuntimeInputRegression::unusedRtvs(argv[2]);
+        } else if (mode == L"predicated-copy" || mode == L"predicated-resolve") {
+            require(argc == 3, "Predication fixture requires the OVRNull directory");
+            virtualdesktop_openxr::RuntimeInputRegression::predicatedTransfer(argv[2], mode == L"predicated-resolve");
         } else if (mode == L"alias" || mode == L"mip" || mode == L"ovr-length" || mode == L"ovr-create" ||
                    mode == L"ovr-replacement") {
             require(argc == 3, "Alias and mip fixtures require the OVRNull directory");

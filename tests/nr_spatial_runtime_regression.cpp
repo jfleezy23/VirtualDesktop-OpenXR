@@ -302,11 +302,11 @@ namespace {
         }
         void beforeCleanup() {
             retainedAtFailure = observed && !retired->resources &&
-                                virtualdesktop_openxr::RuntimeInputRegression::spatialFailureOwnsResources(false, true);
+                                virtualdesktop_openxr::RuntimeInputRegression::recoveredNativeModelRetainsScratch();
         }
         void finish() {
             require(observed && retainedAtFailure && cleanupSucceeded && retired->resources == 1,
-                    "native preparation failure must retain scratch/flags until successful cleanup");
+                    "discarded model recording retains its scratch until successful session cleanup");
             std::cout << "native preparation failure retainedAtFailure=" << retainedAtFailure
                       << " resourcesRetired=" << retired->resources << " cleanupSucceeded=" << cleanupSucceeded << '\n';
         }
@@ -325,10 +325,11 @@ namespace {
         std::array<unsigned, 2> previousGeneration{};
         std::set<ID3D12Resource*> nativeBanks;
         std::set<ID3D12Resource*> publishedBanks;
-        unsigned frame{}, evaluations{}, creations{}, releases{}, failures{}, beforeEvaluations{};
+        unsigned frame{}, evaluations{}, creations{}, releases{}, failures{}, beforeEvaluations{}, beforeCreations{};
+        unsigned faultCalls{}, rawFrames{};
         unsigned previousPercent{100};
         bool nativeOnly{};
-        bool failEvaluation{}, failCreation{}, injectedFailure{};
+        bool failEvaluation{}, failCreation{}, missingEvaluateExport{}, injectedFailure{};
         inline static SpatialRuntimeProbe* active{};
 
         void check(bool condition, const char* message) {
@@ -360,7 +361,9 @@ namespace {
                                                     NVSDK_NGX_Parameter* parameters,
                                                     NVSDK_NGX_Handle** handle) {
             auto& self = *active;
-            if (self.failCreation && self.frame == (self.nativeOnly ? 0u : 5u)) {
+            if (self.failCreation && self.frame == self.faultFrame() && self.creations == self.beforeCreations + 1) {
+                ++self.faultCalls;
+                std::cout << "INJECT_MODEL_REJECTION create frame=" << self.frame << " eye=1\n";
 #ifdef VDXR_NR_SPATIAL_CANDIDATE
                 if (NativePreparationFailure::active)
                     NativePreparationFailure::active->observe(commands);
@@ -405,6 +408,8 @@ namespace {
             if (NVSDK_NGX_FAILED(result))
                 return result;
             if (self.failEvaluation && self.frame == 7 && eye == 1) {
+                ++self.faultCalls;
+                std::cout << "INJECT_MODEL_REJECTION evaluate frame=" << self.frame << " eye=1\n";
 #ifdef VDXR_NR_SPATIAL_CANDIDATE
                 if (NativePreparationFailure::active)
                     NativePreparationFailure::active->observe(commands);
@@ -515,7 +520,8 @@ namespace {
         explicit SpatialRuntimeProbe(const char* backend, const std::string& mode)
             : nativeOnly(mode == "native100" || mode.rfind("native-", 0) == 0),
               failEvaluation(mode == "evaluate-failure" || mode == "native-evaluate-failure"),
-              failCreation(mode == "create-failure" || mode == "native-create-failure") {
+              failCreation(mode == "create-failure" || mode == "native-create-failure"),
+              missingEvaluateExport(mode == "missing-export") {
             const auto path = std::filesystem::absolute(backend) / L"nvngx_dlssnr.dll";
             module = LoadLibraryW(path.c_str());
             require(module && GetProcAddress(module, "NR_Test_GetVariant"),
@@ -523,6 +529,16 @@ namespace {
             create = reinterpret_cast<decltype(create)>(GetProcAddress(module, "NVSDK_NGX_D3D12_CreateFeature"));
             evaluate = reinterpret_cast<decltype(evaluate)>(GetProcAddress(module, "NVSDK_NGX_D3D12_EvaluateFeature"));
             release = reinterpret_cast<decltype(release)>(GetProcAddress(module, "NVSDK_NGX_D3D12_ReleaseFeature"));
+            if (missingEvaluateExport) {
+                const auto variant =
+                    reinterpret_cast<uint32_t(__cdecl*)()>(GetProcAddress(module, "NR_Test_GetVariant"));
+                require(variant && variant() == 1 && create && !evaluate && release,
+                        "missing-export recovery requires precisely the incomplete private test facade");
+                injectedFailure = true;
+                faultCalls = 1;
+                std::cout << "INJECT_MODEL_REJECTION incomplete vendor dispatch\n";
+                return;
+            }
             require(create && evaluate && release, "Private module observation exports missing");
             active = this;
             checkHr(HRESULT_FROM_WIN32(DetourTransactionBegin()));
@@ -533,6 +549,10 @@ namespace {
             checkHr(HRESULT_FROM_WIN32(DetourTransactionCommit()));
         }
         ~SpatialRuntimeProbe() {
+            if (missingEvaluateExport) {
+                FreeLibrary(module);
+                return;
+            }
             if (DetourTransactionBegin() != NO_ERROR || DetourUpdateThread(GetCurrentThread()) != NO_ERROR ||
                 DetourDetach(reinterpret_cast<PVOID*>(&create), onCreate) != NO_ERROR ||
                 DetourDetach(reinterpret_cast<PVOID*>(&evaluate), onEvaluate) != NO_ERROR ||
@@ -545,12 +565,26 @@ namespace {
         void before(int index) {
             frame = index;
             beforeEvaluations = evaluations;
+            beforeCreations = creations;
             constexpr DWORD percent[]{100, 100, 80, 80, 100, 75, 90, 80};
             nrProcessingResolution = nativeOnly ? 100 : percent[std::min<unsigned>(index, 7)];
             // Alternating imports/banks must use this frame, not a cached earlier color.
             expectedOffColour = {{{29u + unsigned(index), 61, 101, 255}, {173, 83u + unsigned(index), 37, 255}}};
         }
+        unsigned faultFrame() const {
+            return missingEvaluateExport ? 0u : failCreation ? (nativeOnly ? 0u : 5u) : 7u;
+        }
+        bool expectsRaw(unsigned index) const {
+            return (failCreation || failEvaluation || missingEvaluateExport) && index >= faultFrame();
+        }
         void after(int) {
+            if (expectsRaw(frame)) {
+                ++rawFrames;
+                if (frame != faultFrame())
+                    check(evaluations == beforeEvaluations && creations == beforeCreations,
+                          "an already-rejected model must not poison subsequent frames");
+                return;
+            }
             check(evaluations == beforeEvaluations + 2, "each frame must run both NGX eyes exactly once");
             check(features.size() == 2, "retain only one current feature per eye after a completed frame");
 #ifdef VDXR_NR_SPATIAL_CANDIDATE
@@ -571,15 +605,18 @@ int main(int argc, char** argv) {
         require(argc == 4,
                 "Usage: nr_spatial_runtime_regression <private-backend-folder> <state> "
                 "<native100|sequence|evaluate-failure|create-failure|[native-]signal-failure|[native-]wait-failure|"
-                "[native-]wait-retry-off|[native-]signal-retry-off|native-create-failure|native-evaluate-failure>");
+                "[native-]wait-retry-off|[native-]signal-retry-off|native-create-failure|native-evaluate-failure|"
+                "missing-export>");
         const std::string mode = argv[3];
         const bool nativeFault = mode.rfind("native-", 0) == 0;
         const std::string fault = nativeFault ? mode.substr(7) : mode;
+        const bool sameFrameRecovery =
+            fault == "create-failure" || fault == "evaluate-failure" || fault == "missing-export";
         const bool retryFrame = fault == "wait-retry-off" || fault == "signal-retry-off";
         const bool signalFailure = fault == "signal-failure" || fault == "signal-retry-off";
         const bool failSubmission = signalFailure || fault == "wait-failure" || retryFrame;
         require(mode == "native100" || mode == "sequence" || mode == "evaluate-failure" || mode == "create-failure" ||
-                    failSubmission || mode == "native-create-failure" || mode == "native-evaluate-failure",
+                    failSubmission || sameFrameRecovery,
                 "Unknown spatial runtime mode");
         std::filesystem::create_directories(std::filesystem::absolute(argv[2]));
         virtualdesktop_openxr::log::logStream.open(std::filesystem::absolute(argv[2]) / "runtime-test.log");
@@ -611,10 +648,8 @@ int main(int argc, char** argv) {
                 beforeFailureCleanup = [&] { submission->beforeRecovery(); };
                 afterFailureCleanup = [&](XrResult result) { submission->cleanupSucceeded = result == XR_SUCCESS; };
             }
-        } else if (nativeFault) {
+        } else if (nativeFault && sameFrameRecovery) {
             preparation = std::make_unique<NativePreparationFailure>();
-            beforeFailureCleanup = [&] { preparation->beforeCleanup(); };
-            afterFailureCleanup = [&](XrResult result) { preparation->cleanupSucceeded = result == XR_SUCCESS; };
         }
 #else
         require(!failSubmission && !nativeFault, "NR fault modes require a matching candidate build");
@@ -629,13 +664,26 @@ int main(int argc, char** argv) {
         refreshColourEachFrame = true;
         expectedOffColour = {{{29, 61, 101, 255}, {173, 83, 37, 255}}};
         inputFrameNrEnabled = [&](int frame) { return !retryFrame || frame != 9; };
-        beforeInputFrame = [&](int frame) { probe.before(frame); };
+        if (sameFrameRecovery)
+            inputFrameNrBypassed = [&](int frame) { return probe.expectsRaw(frame); };
+        beforeInputFrame = [&](int frame) {
+            probe.before(frame);
+#ifdef VDXR_NR_SPATIAL_CANDIDATE
+            if (sameFrameRecovery && !probe.missingEvaluateExport && unsigned(frame) == probe.faultFrame())
+                virtualdesktop_openxr::RuntimeInputRegression::verifyModelRecoverySourceReturn(false);
+#endif
+        };
         afterInputFrame = [&](int frame) {
             if (!retryFrame || frame != 9)
                 probe.after(frame);
 #ifdef VDXR_NR_SPATIAL_CANDIDATE
             if (submission && frame == 7)
                 submission->arm();
+            if (sameFrameRecovery && !probe.missingEvaluateExport && unsigned(frame) == probe.faultFrame()) {
+                virtualdesktop_openxr::RuntimeInputRegression::verifyModelRecoverySourceReturn(true);
+                if (preparation)
+                    preparation->beforeCleanup();
+            }
 #endif
         };
         std::array<XrCompositionLayerProjectionView, 2> views;
@@ -674,12 +722,19 @@ int main(int argc, char** argv) {
                 require(layer.Viewport[eye].Size.w == (eye ? 480 : 512) &&
                             layer.Viewport[eye].Size.h == (eye ? 496 : 512),
                         "spatial processing changed native final viewport dimensions");
-                require(layer.Viewport[eye].Pos.x == int(eye * 512) && layer.Viewport[eye].Pos.y == 0,
-                        "spatial processing changed native final eye packing");
+                if (probe.expectsRaw(probe.frame)) {
+                    require(layer.Viewport[eye].Pos.x == int(eye * 16) && layer.Viewport[eye].Pos.y == int(eye * 8) &&
+                                layer.ColorTexture[eye] !=
+                                    virtualdesktop_openxr::RuntimeInputRegression::nrOutputChain(),
+                            "the affected native End must use this frame\'s raw eye, never a packed NR output");
+                } else {
+                    require(layer.Viewport[eye].Pos.x == int(eye * 512) && layer.Viewport[eye].Pos.y == 0,
+                            "spatial processing changed native final eye packing");
+                }
             }
         };
-        observeSubmittedColour = [](const auto& desc, unsigned) {
-            if (!enabled.load())
+        observeSubmittedColour = [&](const auto& desc, unsigned) {
+            if (!enabled.load() || probe.expectsRaw(probe.frame))
                 return;
             require(desc.Width == 1024 && desc.Height == 512,
                     "final compositor resource must remain the native double-wide bank");
@@ -689,6 +744,7 @@ int main(int argc, char** argv) {
         const auto result = retainedInputMain(5, arguments);
         beforeInputFrame = afterInputFrame = {};
         inputFrameNrEnabled = {};
+        inputFrameNrBypassed = {};
         acceptInputFrameFailure = {};
         observeProjection = {};
         observeSubmittedColour = {};
@@ -700,44 +756,54 @@ int main(int argc, char** argv) {
             submission->finish();
             probe.failures += submission->failures;
         }
-        if (preparation)
+        if (preparation && result == 0) {
+            preparation->cleanupSucceeded = true; // Retained fixture checked actual xrDestroyInstance.
             preparation->finish();
+        }
 #endif
-        require(result == (probe.failEvaluation || probe.failCreation || (failSubmission && !retryFrame) ? 1 : 0),
+        require(result == (failSubmission && !retryFrame ? 1 : 0),
                 "public spatial runtime fixture returned unexpected status");
         require(probe.features.empty() && probe.creations == probe.releases,
                 "normal teardown must release every created feature exactly once");
-        require(probe.evaluations == (probe.failEvaluation ? 16
-                                      : probe.failCreation ? (nativeFault ? 0 : 10)
-                                      : retryFrame         ? 36
-                                      : failSubmission     ? 18
-                                                           : 38),
+        if (sameFrameRecovery) {
+            if (probe.missingEvaluateExport) {
+                using GetStats = void(__cdecl*)(uint32_t*, uint32_t);
+                const auto getStats = reinterpret_cast<GetStats>(GetProcAddress(probe.module, "NR_Test_GetStats"));
+                require(getStats, "incomplete dispatch facade must expose its call counters");
+                std::array<uint32_t, 5> calls{};
+                getStats(calls.data(), static_cast<uint32_t>(calls.size()));
+                require(std::all_of(calls.begin(), calls.end(), [](uint32_t count) { return count == 0; }),
+                        "an incomplete vendor dispatch must never publish or call an entrypoint");
+            }
+            require(probe.injectedFailure && probe.faultCalls == 1 && captured == 19 && probe.rawFrames >= 12,
+                    "model failure must submit the same frame and every later fresh stereo frame without retry");
+            require(!probe.failures, "recovery changed model expectations or native source ownership");
+            std::cout << "STEREO_MODEL_RECOVERY rawFrames=" << probe.rawFrames << " faultCalls=" << probe.faultCalls
+                      << " totalNativeEnds=" << captured << '\n';
+            std::cout << "PASS: public runtime " << mode
+                      << "; native output/identity pixels/depth intact; creates=" << probe.creations
+                      << " releases=" << probe.releases << '\n';
+            return 0;
+        }
+        require(probe.evaluations == (retryFrame       ? 36
+                                      : failSubmission ? 18
+                                                       : 38),
                 "bounded run must observe the exact expected stereo evaluation count");
-        if (probe.failEvaluation) {
-            require(probe.injectedFailure && captured == 7,
-                    "failed second-eye evaluation must propagate without publishing partial native output");
-        }
-        if (probe.failCreation) {
-            require(probe.injectedFailure && captured == (nativeFault ? 0 : 5),
-                    "failed feature creation must propagate without publishing a stale native output");
-        }
         if (retryFrame) {
             require(captured == 18, "retry must continue submitting fresh stereo images after the rejected frame");
         } else if (failSubmission) {
             require(captured == 8, "failed native submission must not publish partial or stale final output");
         }
-        if (!(nativeFault && probe.failCreation)) {
 #ifdef VDXR_NR_SPATIAL_CANDIDATE
-            if (probe.nativeOnly) {
-                require(probe.nativeBanks.size() == 1, "native100 must reuse one cached packed answer scratch");
-                require(probe.publishedBanks.size() > 1, "native100 must still rotate final published output banks");
-            } else {
-                require(probe.nativeBanks.size() > 1, "test must exercise rotating native output banks");
-            }
-#else
+        if (probe.nativeOnly) {
+            require(probe.nativeBanks.size() == 1, "native100 must reuse one cached packed answer scratch");
+            require(probe.publishedBanks.size() > 1, "native100 must still rotate final published output banks");
+        } else {
             require(probe.nativeBanks.size() > 1, "test must exercise rotating native output banks");
-#endif
         }
+#else
+        require(probe.nativeBanks.size() > 1, "test must exercise rotating native output banks");
+#endif
         require(!probe.failures, "spatial backend geometry/lifecycle assertions failed");
         std::cout << "PASS: public runtime " << mode
                   << "; native output/identity pixels/depth intact; creates=" << probe.creations

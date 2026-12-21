@@ -21,7 +21,7 @@ function Assert-RuntimeResult {
         throw "$Mode emitted an assertion failure despite its exit status."
     }
     $failures = @($lines | Where-Object { $_.TrimStart().StartsWith('FAIL:') })
-    $faultModes = @('evaluate-failure','create-failure','signal-failure','wait-failure')
+    $faultModes = @('signal-failure','wait-failure')
     if ($faultModes -contains $Mode) {
         if ($failures.Count -ne 1 -or $failures[0] -cne 'FAIL: xrEndFrame(session, &end): -2') {
             throw "$Mode must emit exactly its one expected injected xrEndFrame failure."
@@ -144,7 +144,8 @@ if (!$Run) { exit 0 }
 if (!$OvrNull) { throw 'Run requires the explicitly selected source OVRNull DLL.' }
 Copy-Item -LiteralPath $OvrNull -Destination "$backend/LibOVRRT64_1.dll"
 $modes = if ($CandidateSpatial) {
-    @('native100', 'sequence', 'evaluate-failure', 'create-failure', 'signal-failure', 'wait-failure',
+    @('native100', 'sequence', 'evaluate-failure', 'create-failure', 'native-evaluate-failure',
+      'native-create-failure', 'signal-failure', 'wait-failure',
       'wait-retry-off', 'signal-retry-off', 'native-wait-retry-off', 'native-signal-retry-off')
 } else { @('native100', 'sequence') }
 if ($NegativeControl -eq 'DropUncertainOwnership') { $modes = @('signal-failure') }

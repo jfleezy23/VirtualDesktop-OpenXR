@@ -27,6 +27,17 @@ namespace virtualdesktop_openxr {
         PredictionReservationReason reason{};
         // The actual public timestamp returned by this Wait, including clamp.
         int64_t returnedDisplayTime{};
+        uint32_t autoMode{}; // Target at reservation, including native (1). Zero denotes fixed mode.
+        // Stereo viewport, NR route/scale/coverage, colour formats, and observed pre-SR input sizes.
+        static constexpr std::size_t beforeSrInputOffset = 9;
+        std::array<int64_t, beforeSrInputOffset + 4> workload{};
+        double appStartSeconds{}, appCpuMs{}, appGpuMs{}, sourceEndSeconds{};
+        // Published with this packet. The application-side timeline is immutable for the session.
+        uint64_t nativeAppFenceValue{};
+        uintptr_t nativeAppFenceDomain{};
+        double nativeAppFenceIssued{};
+        bool autoGameplay{};
+        bool autoNrEnabled{}; // Effective NR setting for this gameplay sample, including temporary route outages.
     };
 
     struct FrameGenerationSlotPlan {

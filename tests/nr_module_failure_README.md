@@ -16,7 +16,7 @@ The executable rejects a facade whose exported variant does not match its mode:
 
 | Mode | Facade folder | Checks |
 | --- | --- | --- |
-| `missing-export` | `bin/tests/module-missing` | Two failed frames cannot publish an incomplete NGX dispatch table; teardown and fresh instance creation succeed. |
+| `missing-export` | `bin/tests/module-missing` | The first frame and a fresh next frame submit through the original stereo path. An incomplete NGX dispatch table is never called. Teardown and fresh instance creation succeed. |
 | `shutdown-retry` | `bin/tests/module-shutdown` | One vendor shutdown failure returns an API error; dropping the test's VDXR reference leaves its code pinned, a second instance is rejected, and direct same-handle cleanup retry succeeds. |
 | `partial-create` | `bin/tests/module-partial` | After one rendered stub frame and session teardown, an actual main-thread registry read throws once during session creation. Failed and retried session creation must perform no NR initialization, return a null failed session, and permit a clean retry. The first submitted NR frame is the lazy initialization boundary. |
 | `foreign-import` | `bin/tests/module-import` | The fake module replaces its own actual `GetModuleFileNameW` import with a foreign function while retaining VDXR's shim. Teardown must preserve that foreign pointer and report failure, pin VDXR, then succeed after the fixture restores the owned shim. |

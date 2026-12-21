@@ -62,6 +62,25 @@ namespace RUNTIME_NAMESPACE {
 
     // Forward the xrGetInstanceProcAddr() call to the dispatcher.
     XrResult XRAPI_CALL xrGetInstanceProcAddr(XrInstance instance, const char* name, PFN_xrVoidFunction* function) {
+        if (!function) {
+            return XR_ERROR_VALIDATION_FAILURE;
+        }
+        *function = nullptr;
+        if (!name) {
+            return XR_ERROR_VALIDATION_FAILURE;
+        }
+
+        if (instance == XR_NULL_HANDLE) {
+            const std::string_view command(name);
+            if (command == "xrEnumerateApiLayerProperties" || command == "xrInitializeLoaderKHR") {
+                // API layer enumeration belongs to the loader, and this runtime has no loader-init hook.
+                return XR_ERROR_FUNCTION_UNSUPPORTED;
+            }
+            if (command != "xrEnumerateInstanceExtensionProperties" && command != "xrCreateInstance") {
+                return XR_ERROR_HANDLE_INVALID;
+            }
+        }
+
         TraceLocalActivity(local);
         TraceLoggingWriteStart(local, "xrGetInstanceProcAddr");
 

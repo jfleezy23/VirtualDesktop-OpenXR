@@ -72,7 +72,7 @@ namespace vdxr_profiles {
         int maximum;
         bool optionalPerGame{};
     };
-    inline constexpr std::array<Rule, 12> Rules{{
+    inline constexpr std::array<Rule, 13> Rules{{
         {"DLSSNR_Enabled", L"DLSSNR_Enabled", 0, 0, 1},
         {"DLSSNR_Style", L"DLSSNR_Style", 0, 0, 2},
         {"DLSSNR_Intensity", L"DLSSNR_Intensity", 100, 0, 100},
@@ -81,10 +81,11 @@ namespace vdxr_profiles {
         {"DLSSNR_SkinStructureStrength", L"DLSSNR_SkinStructureStrength", 50, 0, 100},
         {"FoveationSize", L"FoveationSize", 100, 0, 100},
         {"DLSSNR_ProcessingResolution", L"DLSSNR_ProcessingResolution", 100, 50, 100},
-        {"FrameGenerationMode", L"FrameGenerationMode", 0, 0, 4},
+        {"FrameGenerationMode", L"FrameGenerationMode", 0, 0, 5},
         {"FrameGenerationBackend", L"FrameGenerationBackend", 0, 0, 1},
         {"FrameGenerationDepthMode", L"FrameGenerationDepthMode", 1, 0, 2},
         {"FrameGenerationNvidiaFlowPreset", L"FrameGenerationNvidiaFlowPreset", 0, 0, 2, true},
+        {"DLSSNR_Weights", L"DLSSNR_Weights", 0, 0, 3, true},
     }};
 
     inline bool isProfileSetting(const std::string& name) {

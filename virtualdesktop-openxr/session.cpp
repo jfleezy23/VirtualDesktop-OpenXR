@@ -27,6 +27,7 @@
 #include "log.h"
 #include "runtime.h"
 #include "game_profiles.h"
+#include "nr_model_weights.h"
 #include "utils.h"
 
 namespace virtualdesktop_openxr {
@@ -178,6 +179,9 @@ namespace virtualdesktop_openxr {
                 initializeSubmissionDevice("Headless");
             }
 
+            // Freeze the provider for this game even if live NR is initially disabled.
+            if (!m_isHeadless)
+                (void)requestedNrWeights();
             // Read configuration and set up the session accordingly.
             refreshSettings();
 
@@ -424,10 +428,16 @@ namespace virtualdesktop_openxr {
         m_needStartAsyncSubmissionThread = m_useAsyncSubmission;
         const auto startupSettings = vdxr_profiles::readCurrent(xr::utf8_to_wide(RegPrefix));
         const auto requestedFrameGeneration = startupSettings.get("FrameGenerationMode").value_or(0);
-        m_frameGenerationMode = m_useAsyncSubmission && (requestedFrameGeneration == 2 ||
-                                                         requestedFrameGeneration == 3 || requestedFrameGeneration == 4)
-                                    ? static_cast<uint32_t>(requestedFrameGeneration)
-                                    : 0;
+        m_autoFgEnabled = m_useAsyncSubmission && requestedFrameGeneration == 5;
+        m_autoFgNextMode = m_autoFgEnabled ? 3u : 0u;
+        m_autoFgMaxMode = 4;
+        m_autoFgLastInputs = {};
+        m_frameGenerationMode =
+            m_autoFgEnabled ? 4
+            : m_useAsyncSubmission &&
+                    (requestedFrameGeneration == 2 || requestedFrameGeneration == 3 || requestedFrameGeneration == 4)
+                ? static_cast<uint32_t>(requestedFrameGeneration)
+                : 0;
         // Snapshot all FG requests together. Registry notifications only refresh live NR;
         // Frame-generation settings remain fixed until the next session begins.
         m_frameGenerationBackend = startupSettings.get("FrameGenerationBackend").value_or(0);
@@ -438,6 +448,8 @@ namespace virtualdesktop_openxr {
                      startupSettings.invalidName.c_str());
         }
 #ifndef _WIN64
+        m_autoFgEnabled = false;
+        m_autoFgNextMode = 0;
         m_frameGenerationMode = 0;
 #endif
         m_frameGenerationUnavailable = false;
