@@ -186,6 +186,25 @@ class LaunchTreeTests(unittest.TestCase):
     def activate(self, label):
         return trees.activate(self.config_path, label, self.runtime, platform=self.platform)
 
+    def test_stock_recovery_with_missing_custom_host_still_checks_ownership(self):
+        self.runtime.unlink()
+        with self.assertRaises(ValueError):
+            trees.activate(self.config_path, "Stock VDXR", self.base / "wrong.dll", platform=self.platform)
+        self.assertTrue(trees.activate(self.config_path, "Stock VDXR", None, platform=self.platform))
+        self.assertTrue(trees.inspect_selection(self.config_path, "Stock VDXR", platform=self.platform))
+        with self.assertRaises(ValueError):
+            self.activate("Custom VDXR")
+
+    def test_cache_rebuild_restores_common_members_only_when_owned_entry_is_absent(self):
+        stock = {"SteamProductInfos": {"42": {"present": True, "value": {"appId": 42, "exe": "original"}}}}
+        custom = copy.deepcopy(stock)
+        custom["SteamProductInfos"]["42"]["value"]["exe"] = "custom"
+        rebuilt = trees._merge({"SteamProductInfos": {}}, stock, custom)
+        self.assertEqual(rebuilt["SteamProductInfos"]["42"], {"appId": 42, "exe": "original"})
+        live = {"SteamProductInfos": {"42": {"appId": 99, "vendor": 3}}}
+        self.assertEqual(trees._merge(live, stock, custom)["SteamProductInfos"]["42"],
+                         {"appId": 99, "exe": "original", "vendor": 3})
+
     def test_round_trip_preserves_original_custom_files_values_and_unrelated_state(self):
         before_values = copy.deepcopy(self.platform.values)
         self.assertTrue(self.activate("Stock VDXR"))

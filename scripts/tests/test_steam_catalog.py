@@ -42,6 +42,20 @@ class SteamCatalogTests(unittest.TestCase):
     def metadata(self, *targets, frame_app_ids=None):
         return self.resolve(targets, frame_app_ids=frame_app_ids, steam_roots=[self.client])
 
+    def test_consistent_manifest_shared_between_clients_prefers_existing_art(self):
+        second = self.root / "Second"
+        (second / "steamapps").mkdir(parents=True)
+        shared = str(self.client).replace("\\", "\\\\")
+        (second / "steamapps/libraryfolders.vdf").write_text(
+            f'"libraryfolders" {{ "1" "{shared}" }}', encoding="utf-8")
+        exe = self.executable(self.write_manifest("111", "Official Title", "Arena"))
+        cache = second / "appcache/librarycache/111"
+        cache.mkdir(parents=True)
+        self.assertEqual(self.resolve([exe], steam_roots=[self.client, second]),
+                         {exe: ("Official Title", "111", cache)})
+        self.write_manifest("222", "Another Game", "Arena")
+        self.assertEqual(self.resolve([exe], steam_roots=[self.client, second]), {})
+
     def test_reads_names_from_modern_and_legacy_library_entries(self):
         modern = self.root / "Second Drive"
         legacy = self.root / "Legacy Library"
@@ -82,6 +96,14 @@ class SteamCatalogTests(unittest.TestCase):
         sibling = self.executable(self.root / "Custom Launch Tree", "Other.exe")
         self.assertEqual(self.metadata(target, sibling, frame_app_ids={target: "111"}),
                          {target: ("First", "111", self.cache / "111")})
+
+    def test_consistent_frame_id_keeps_local_art_with_duplicate_client_caches(self):
+        target = self.executable(self.root / "Custom Launch Tree")
+        second = self.root / "Second"
+        (self.cache / "111").mkdir(parents=True)
+        (second / "appcache/librarycache/111").mkdir(parents=True)
+        self.assertEqual(self.resolve([target], steam_roots=[self.client, second], frame_app_ids={target: "111"}),
+                         {target: (None, "111", self.cache / "111")})
 
     def test_exact_frame_id_can_reuse_verified_local_cache_without_a_manifest(self):
         (self.cache / "111").mkdir(parents=True)

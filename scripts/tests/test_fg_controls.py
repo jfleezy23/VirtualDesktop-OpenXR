@@ -154,7 +154,7 @@ class FrameGenerationControlsTests(unittest.TestCase):
         self.assertTrue(all(access & 256 for operation, access in self.registry.access if operation == "write"))
 
     def test_invalid_stored_type_or_mode_is_reported_without_writing(self):
-        for stored in [(5, 4), ("3", 1)]:
+        for stored in [(1, 4), (6, 4), ("3", 1)]:
             with self.subTest(stored=stored):
                 self.registry.values["FrameGenerationMode"] = stored
                 with self.assertRaises(ValueError):

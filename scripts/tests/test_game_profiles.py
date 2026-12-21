@@ -56,7 +56,7 @@ class ProfileTests(unittest.TestCase):
     def test_complete_roundtrip_inherits_individual_missing_values_and_reset(self):
         globals_ = dict(self.p.GLOBAL_DEFAULTS, DLSSNR_Intensity=87, FoveationSize=95)
         self.store.save(None, globals_)
-        effective_globals = {**globals_, self.p.NVIDIA_FLOW_PRESET: 0}
+        effective_globals = {**globals_, **self.p.PER_GAME_DEFAULTS}
         self.store.save(self.exe, {"FrameGenerationMode": 4, "DLSSNR_Enabled": 1})
         values, sources = self.store.load(self.exe)
         self.assertEqual(values["FrameGenerationMode"], 4)
@@ -192,6 +192,7 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(values["DLSSNR_Intensity"], 73)
         self.assertEqual(values["DLSSNR_ProcessingResolution"], 80)
         self.assertEqual(values["FrameGenerationMode"], 4)
+        self.assertEqual(sources.pop(self.p.NR_WEIGHTS), "default")
         self.assertEqual(set(sources.values()), {"profile"})
         self.assertEqual(self.store.load(None)[0]["DLSSNR_Intensity"], 89)
         app.reset_defaults()
@@ -216,15 +217,17 @@ class ProfileTests(unittest.TestCase):
                                FrameGenerationBackend=0, FoveationSize=90)
         self.store.save(None, changed_globals)
         saved, sources = self.store.load(self.exe)
-        self.assertEqual(saved, {**original, self.p.NVIDIA_FLOW_PRESET: 0},
+        self.assertEqual(saved, {**original, **self.p.PER_GAME_DEFAULTS},
                          "Saved game setup drifted when Globals changed")
+        self.assertEqual(sources.pop(self.p.NR_WEIGHTS), "default")
         self.assertEqual(set(sources.values()), {"profile"})
-        effective_globals = {**changed_globals, self.p.NVIDIA_FLOW_PRESET: 0}
+        effective_globals = {**changed_globals, **self.p.PER_GAME_DEFAULTS}
         self.assertEqual(self.store.load(None)[0], effective_globals)
         app.reset_defaults()
         inherited, sources = self.store.load(self.exe)
         self.assertEqual(inherited, effective_globals)
         self.assertEqual(sources.pop(self.p.NVIDIA_FLOW_PRESET), "default")
+        self.assertEqual(sources.pop(self.p.NR_WEIGHTS), "default")
         self.assertEqual(set(sources.values()), {"global"})
 
     def test_scope_switch_flushes_pending_global_sliders(self):

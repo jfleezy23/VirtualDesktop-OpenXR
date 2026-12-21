@@ -10,6 +10,8 @@ import winreg
 
 REGISTRY_PATH = r"SOFTWARE\Virtual Desktop, Inc.\OpenXR"
 NVIDIA_FLOW_PRESET = "FrameGenerationNvidiaFlowPreset"
+NR_WEIGHTS = "DLSSNR_Weights"
+REQUIRED_FG_SETTINGS = ("FrameGenerationMode", "FrameGenerationBackend")
 GLOBAL_DEFAULTS = {
     "DLSSNR_Enabled": 0, "DLSSNR_Style": 0, "DLSSNR_Intensity": 100,
     "DLSSNR_LocalToneStrength": 20, "DLSSNR_LocalStructureStrength": 70,
@@ -17,7 +19,10 @@ GLOBAL_DEFAULTS = {
     "DLSSNR_ProcessingResolution": 100, "FrameGenerationMode": 0,
     "FrameGenerationBackend": 0, "FrameGenerationDepthMode": 1,
 }
-DEFAULTS = {**GLOBAL_DEFAULTS, NVIDIA_FLOW_PRESET: 0}
+REQUIRED_NR_SETTINGS = tuple(name for name in GLOBAL_DEFAULTS
+                             if name.startswith("DLSSNR_") or name == "FoveationSize")
+PER_GAME_DEFAULTS = {NVIDIA_FLOW_PRESET: 0, NR_WEIGHTS: 0}
+DEFAULTS = {**GLOBAL_DEFAULTS, **PER_GAME_DEFAULTS}
 
 
 def normalize_executable(path):
@@ -60,13 +65,18 @@ def profile_id(executable):
 def validate(name, value, kind=winreg.REG_DWORD):
     if name not in DEFAULTS or kind != winreg.REG_DWORD or type(value) is not int:
         raise ValueError(f"Invalid {name}: an integer DWORD is required.")
-    allowed = ((0, 2, 3, 4) if name == "FrameGenerationMode" else
+    allowed = ((0, 2, 3, 4, 5) if name == "FrameGenerationMode" else
                (0, 1) if name in ("DLSSNR_Enabled", "FrameGenerationBackend") else
                range(3) if name in ("DLSSNR_Style", "FrameGenerationDepthMode", NVIDIA_FLOW_PRESET) else
+               range(4) if name == NR_WEIGHTS else
                range(50, 101) if name == "DLSSNR_ProcessingResolution" else range(101))
     if value not in allowed:
         raise ValueError(f"Invalid {name}: value is outside its supported range.")
     return value
+
+
+class MissingProfileIdentity(ValueError):
+    """An interrupted profile creation can be reset at its exact computed key."""
 
 
 class ProfileStore:
@@ -94,17 +104,19 @@ class ProfileStore:
         except FileNotFoundError:
             return
         stored = self._read(path, "ExecutablePath")
-        if stored is None and allow_missing_metadata:
-            return
+        if stored is None:
+            if allow_missing_metadata:
+                return
+            raise MissingProfileIdentity("Profile executable identity is missing.")
         if stored != (normalize_executable(executable), winreg.REG_SZ):
-            raise ValueError("Profile executable identity is missing or mismatched; profile rejected.")
+            raise ValueError("Profile executable identity is mismatched. No changes are allowed.")
 
     def load(self, executable=None, errors=None):
         self._check_identity(executable)
         path = self.path(executable)
         values, sources = {}, {}
         for name, default in DEFAULTS.items():
-            per_game_only = name == NVIDIA_FLOW_PRESET
+            per_game_only = name in PER_GAME_DEFAULTS
             stored = None if per_game_only and executable is None else self._read(path, name)
             source = "profile" if executable is not None else "global"
             if stored is None and executable is not None and not per_game_only:
@@ -115,21 +127,31 @@ class ProfileStore:
                 if per_game_only:
                     values[name], sources[name] = default, "invalid"
                     if errors is not None:
-                        errors.append(f"{error} Medium shown; select a preset and save to replace it.")
+                        label = "Stock B" if name == NR_WEIGHTS else "Medium"
+                        errors.append(f"{error} {label} shown. Stored value unchanged.")
                     continue
-                # A malformed FG depth request must not reset otherwise valid NR.
-                # Strict callers still reject it; Controls may display a warning.
+                # The runtime disables the affected feature on a bad required setting.
+                # Strict callers still reject malformed settings; the editor can save independent weights.
+                if errors is not None and name in (*REQUIRED_FG_SETTINGS, *REQUIRED_NR_SETTINGS):
+                    values[name], sources[name] = default, "invalid"
+                    feature = "FG" if name in REQUIRED_FG_SETTINGS else "NR"
+                    errors.append(f"{error} Invalid {source} setting. {feature} is off; stored request unchanged.")
+                    continue
                 if name != "FrameGenerationDepthMode" or errors is None:
                     raise
                 values[name], source = default, "invalid"
                 errors.append(f"{error} Depth assist shown; stored request unchanged.")
             sources[name] = "default" if stored is None else source
+        if any(sources[name] == "invalid" for name in REQUIRED_FG_SETTINGS):
+            values["FrameGenerationMode"] = 0
+        if any(sources[name] == "invalid" for name in REQUIRED_NR_SETTINGS):
+            values["DLSSNR_Enabled"] = 0
         return values, sources
 
     def save(self, executable, values):
         # Validate the whole draft before opening a writable key.
-        if executable is None and NVIDIA_FLOW_PRESET in values:
-            raise ValueError("NVIDIA flow preset can only be saved in a game profile.")
+        if executable is None and PER_GAME_DEFAULTS.keys() & values.keys():
+            raise ValueError("NVIDIA flow preset and NR model weights can only be saved in a game profile.")
         for name, value in values.items():
             validate(name, value)
         self._check_identity(executable)

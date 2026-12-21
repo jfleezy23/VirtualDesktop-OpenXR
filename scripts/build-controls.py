@@ -34,6 +34,7 @@ SOURCE_FILES = (
     "scripts/tests/test_controls_game_picker.py", "scripts/tests/test_steam_catalog.py",
     "scripts/tests/test_depth_controls.py", "scripts/tests/test_controls_candidate_package.py",
     "scripts/tests/test_controls_self_test_depth.py", "scripts/tests/test_nvidia_flow_preset.py",
+    "scripts/tests/test_nr_weights.py",
     "scripts/licenses/Tcl-8.6.15.txt", "docs/NR-FG-QUICKSTART.md", "docs/NR-FG-CONTROLS.md", "docs/SIDE-BY-SIDE-RUNTIME.md",
     "docs/GAME-COMPATIBILITY.md", "LICENSE", "docs/DEPTH-MODES.md",
     "scripts/licenses/OpenSSL-3.0.16.txt", "scripts/licenses/zlib-1.3.1.txt",

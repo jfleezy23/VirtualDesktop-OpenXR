@@ -49,6 +49,184 @@ class DepthFixture(unittest.TestCase):
         return app
 
 
+class ControlsAuditTests(DepthFixture):
+    exe = r"C:\ProfileFixtures\One\fixture.exe"
+
+    def test_rejected_identity_is_read_only_and_can_be_left_without_saving(self):
+        app = self.app()
+        path = app.profile_store.path(self.exe)
+        self.registry.keys[path] = {"ExecutablePath": (r"c:\unrelated.exe", self.registry.REG_SZ)}
+        app.load_scope(self.exe)
+        self.assertFalse(app.profile_valid)
+        for widget in (app.nr_toggle, app.fg_selector, app.backend_selector, app.depth_mode_selector,
+                       app.save_profile_button, app.reset_button):
+            self.assertTrue(widget.instate(["disabled"]), widget)
+        app.nr_toggle.invoke()
+        self.assertFalse(app.profile_dirty)
+        self.assertTrue(app.confirm_profile_switch())
+        self.assertFalse(self.registry.writes)
+
+    def test_interrupted_profile_can_still_reset(self):
+        app = self.app()
+        self.registry.keys[app.profile_store.path(self.exe)] = {}
+        app.load_scope(self.exe)
+        self.assertFalse(app.profile_valid)
+        self.assertTrue(app.reset_button.instate(["!disabled"]))
+        app.reset_button.invoke()
+        self.assertTrue(app.profile_valid)
+
+    def test_failed_profile_reload_does_not_claim_success(self):
+        app = self.app()
+        app.load_scope(self.exe)
+        app.variables[1].set(83)
+        with mock.patch.object(app.profile_store, "load", side_effect=OSError("unreadable")):
+            self.assertFalse(app.save_profile())
+        self.assertIn("unreadable", app.status.get())
+        self.assertNotIn("setup saved", app.status.get())
+
+    def test_return_to_globals_keeps_valid_fg_field_when_other_field_is_malformed(self):
+        self.registry.values.update(FrameGenerationMode=(3, 4), FrameGenerationBackend=(9, 4))
+        app = self.app()
+        self.assertEqual(app.frame_generation.get(), "OFXR 3×")
+        app.load_scope(self.exe)
+        app.load_scope(None)
+        self.assertEqual(app.frame_generation.get(), "OFXR 3×")
+        self.assertIn("invalid", app.status.get().lower())
+        self.registry.values.update(FrameGenerationMode=(1, 4), FrameGenerationBackend=(1, 4))
+        app.load_scope(None)
+        self.assertEqual(app.frame_generation_backend.get(), "FidelityFX (full resolution)")
+        self.assertFalse(self.registry.writes)
+
+    def test_live_discovery_error_survives_refresh(self):
+        app = self.app()
+        with mock.patch.object(app.live_worker, "latest", return_value=([], "Live discovery unavailable")):
+            app.root.after_cancel(app.live_poll_id)
+            app.poll_live_status()
+        app.update_runtime_controls()
+        self.assertIn("Live discovery unavailable", app.live_text.get())
+
+    def test_explicit_repair_of_same_depth_default_after_reverting_weights(self):
+        with mock.patch.object(gui.runtime_selection, "host_features", return_value={"nr_weights"}, create=True):
+            app = self.app()
+            store = app.profile_store
+            store.save(self.exe, {"DLSSNR_Weights": 1})
+            path = store.path(self.exe)
+            self.registry.keys[path][DEPTH] = (9, 4)
+            app.load_scope(self.exe)
+            for label in ("Stock B", "StrongB NBA"):
+                app.nr_weights_selector.set(label)
+                app.nr_weights_selector.event_generate("<<ComboboxSelected>>")
+            self.assertFalse(app.profile_dirty)
+            app.depth_mode_selector.event_generate("<<ComboboxSelected>>")
+            self.assertTrue(app.profile_dirty)
+            self.assertTrue(app.save_profile())
+            self.assertEqual(store._read(path, DEPTH), (1, 4))
+            self.assertEqual(store._read(path, "DLSSNR_Weights"), (1, 4))
+
+    def test_explicit_medium_repair_saved_even_alongside_weight_change(self):
+        with mock.patch.object(gui.runtime_selection, "host_features", return_value={"nr_weights"}, create=True):
+            app = self.app()
+            store = app.profile_store
+            store.save(self.exe, {})
+            path = store.path(self.exe)
+            preset = gui.game_profiles.NVIDIA_FLOW_PRESET
+            self.registry.keys[path][preset] = (9, 4)
+            app.load_scope(self.exe)
+            app.nvidia_flow_preset_selector.event_generate("<<ComboboxSelected>>")
+            app.nr_weights_selector.set("StrongB NBA")
+            app.nr_weights_selector.event_generate("<<ComboboxSelected>>")
+            self.assertTrue(app.save_profile())
+            self.assertEqual(store._read(path, preset), (0, 4))
+            self.assertEqual(store._read(path, "DLSSNR_Weights"), (1, 4))
+            self.assertIsNone(store._read(path, "DLSSNR_Intensity"))
+
+    def test_auto_supported_and_old_weights_preserved(self):
+        with mock.patch.object(gui.runtime_selection, "host_features", return_value={"auto_fg"}, create=True):
+            app = self.app()
+            self.assertIn("Auto (experimental)", app.fg_selector.cget("values"))
+            app.fg_selector.set("Auto (experimental)")
+            app.fg_selector.event_generate("<<ComboboxSelected>>")
+            self.assertEqual(self.registry.values["FrameGenerationMode"], (5, 4))
+            app.profile_store.save(self.exe, {"DLSSNR_Weights": 2})
+            app.load_scope(self.exe)
+            self.assertEqual(app.frame_generation.get(), "Auto (experimental)")
+            self.assertTrue(app.nr_weights_selector.instate(["disabled"]))
+            app.variables[1].set(66)
+            self.assertTrue(app.save_profile())
+            values, sources = app.profile_store.load(self.exe)
+            self.assertEqual(values["DLSSNR_Weights"], 2)
+            self.assertEqual(values["FrameGenerationMode"], 5)
+            self.assertEqual(sources["FrameGenerationMode"], "profile")
+
+    def test_unsupported_auto_preserved_without_saving_or_pinning_it(self):
+        with mock.patch.object(gui.runtime_selection, "host_features", return_value=set(), create=True):
+            self.registry.values.update(FrameGenerationMode=(5, 4))
+            app = self.app()
+            self.assertNotIn("Auto (experimental)", app.fg_selector.cget("values"))
+            self.assertIn("Auto", app.frame_generation.get())
+            app.load_scope(self.exe)
+            self.assertTrue(app.nr_weights_selector.instate(["disabled"]))
+            self.assertIn("Auto", app.runtime_features_note.get())
+            app.variables[1].set(83)
+            self.assertTrue(app.save_profile())
+            self.assertIsNone(app.profile_store._read(app.profile_store.path(self.exe), "FrameGenerationMode"))
+            self.assertEqual(self.registry.values["FrameGenerationMode"], (5, 4))
+            app.fg_selector.set("OFXR 2×")
+            app.fg_selector.event_generate("<<ComboboxSelected>>")
+            self.assertTrue(app.save_profile())
+            self.assertEqual(app.profile_store.load(self.exe)[0]["FrameGenerationMode"], 2)
+
+    def test_unsupported_weight_does_not_prompt_an_impossible_selection(self):
+        with mock.patch.object(gui.runtime_selection, "host_features", return_value={"auto_fg"}):
+            app = self.app()
+            app.profile_store.save(self.exe, {})
+            self.registry.keys[app.profile_store.path(self.exe)]["DLSSNR_Weights"] = ("bad", 1)
+            app.load_scope(self.exe)
+            self.assertIn("DLSSNR_Weights", app.status.get())
+            self.assertNotIn("Choose a value", app.status.get())
+            self.assertTrue(app.nr_weights_selector.instate(["disabled"]))
+
+    def test_switching_hosts_refreshes_choices_and_preserves_existing_values(self):
+        with mock.patch.object(gui.runtime_selection, "host_features", return_value={"auto_fg"}) as features, \
+                mock.patch.object(gui.runtime_selection, "write_selection", return_value=False):
+            app = self.app()
+            app.profile_store.save(self.exe, {"FrameGenerationMode": 5})
+            app.load_scope(self.exe)
+            app.runtime_selection.set(gui.runtime_selection.STOCK_LABEL)
+            app.on_runtime_changed()
+            self.assertTrue(app.fg_selector.instate(["disabled"]))
+            features.return_value = {"nr_weights"}
+            app.runtime_selection.set(gui.runtime_selection.CUSTOM_LABEL)
+            app.on_runtime_changed()
+            self.assertTrue(app.nr_weights_selector.instate(["readonly"]))
+            self.assertNotIn(gui.AUTO_LABEL, app.fg_selector.cget("values"))
+            self.assertIn("Auto", app.runtime_features_note.get())
+            app.fg_selector.set("OFXR 3×")
+            app.fg_selector.event_generate("<<ComboboxSelected>>")
+            self.assertNotIn("Auto", app.runtime_features_note.get())
+            self.assertEqual(app.profile_store.load(self.exe)[0]["FrameGenerationMode"], 5)
+
+    def test_global_auto_rechecks_support_at_write_time(self):
+        with mock.patch.object(gui.runtime_selection, "host_features", return_value={"auto_fg"}) as features:
+            app = self.app()
+            features.return_value = set()
+            app.fg_selector.set(gui.AUTO_LABEL)
+            app.fg_selector.event_generate("<<ComboboxSelected>>")
+            self.assertFalse(self.registry.writes)
+            self.assertEqual(app.frame_generation.get(), "Off")
+            self.assertNotIn(gui.AUTO_LABEL, app.fg_selector.cget("values"))
+
+    def test_runtime_changed_while_editing_prevents_new_auto_write(self):
+        with mock.patch.object(gui.runtime_selection, "host_features", return_value={"auto_fg"}, create=True) as features:
+            app = self.app()
+            app.load_scope(self.exe)
+            app.fg_selector.set("Auto (experimental)")
+            app.fg_selector.event_generate("<<ComboboxSelected>>")
+            features.return_value = set()
+            self.assertFalse(app.save_profile())
+            self.assertFalse(self.registry.writes)
+            self.assertTrue(app.profile_dirty)
+
 class DepthControlsTests(DepthFixture):
     def test_absent_setting_requests_depth_assist_without_startup_writes(self):
         app = self.app()
@@ -185,6 +363,7 @@ class DepthProfileTests(DepthFixture):
         values, sources = self.store.load(self.exe)
         self.assertEqual(values[DEPTH], 1)
         self.assertEqual({key: values[key] for key in old_setup}, old_setup)
+        self.assertEqual(sources.pop(gui.game_profiles.NR_WEIGHTS), "default")
         self.assertEqual(set(sources.values()), {"profile"})
         app.reset_defaults()
         self.assertEqual(app.frame_generation_depth_mode.get(), "Standard")
@@ -194,7 +373,7 @@ class DepthProfileTests(DepthFixture):
         original = dict(gui.game_profiles.GLOBAL_DEFAULTS, DLSSNR_Enabled=1, DLSSNR_Intensity=89,
                         FrameGenerationMode=4, FrameGenerationBackend=1)
         self.store.save(None, original)
-        effective_globals = {**original, gui.game_profiles.NVIDIA_FLOW_PRESET: 0}
+        effective_globals = {**original, **gui.game_profiles.PER_GAME_DEFAULTS}
         app = self.app(self.store)
         for label, value in (("Standard", 0), ("Depth assist", 1), ("Depth reconstruction (experimental)", 2)):
             app.load_scope(self.exe)
@@ -206,6 +385,7 @@ class DepthProfileTests(DepthFixture):
             self.assertTrue(app.save_profile())
             values, sources = self.store.load(self.exe)
             self.assertEqual(values, dict(effective_globals, FrameGenerationDepthMode=value))
+            self.assertEqual(sources.pop(gui.game_profiles.NR_WEIGHTS), "default")
             self.assertEqual(set(sources.values()), {"profile"})
             self.assertEqual(self.store.load()[0], effective_globals)
 

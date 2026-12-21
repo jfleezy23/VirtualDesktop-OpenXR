@@ -16,6 +16,29 @@ class LocalFilesTests(unittest.TestCase):
         self.local_directory = local_directory
         self.read_local_bytes = read_local_bytes
 
+    def test_readable_metadata_while_client_has_writable_handle(self):
+        file = self.path / "metadata.txt"
+        file.write_bytes(b"valid")
+        with file.open("r+b"):
+            self.assertTrue(self.is_local_file(file))
+            self.assertEqual(self.read_local_bytes(file, 5), b"valid")
+            self.assertIsNone(self.read_local_bytes(file, 4))
+
+    def test_read_rejects_a_file_that_changes_size_after_open(self):
+        from unittest.mock import patch
+        file = self.path / "metadata.txt"
+        file.write_bytes(b"abc")
+        for observed in (2, 4):
+            with patch("vdxr_local_files._file_size", return_value=observed):
+                self.assertIsNone(self.read_local_bytes(file, 20))
+
+    def test_large_directory_does_not_drop_later_pages(self):
+        names = {f"artwork-{i:04d}.json" for i in range(175)}
+        for name in names:
+            (self.path / name).touch()
+        with self.local_directory(self.path) as directory:
+            self.assertEqual({p.name for p in directory.iterdir()}, names)
+
     def test_reads_exact_limit_and_uses_binary_mode(self):
         file = self.path / "metadata.txt"
         file.write_bytes(b"a\r\n\x1ab")

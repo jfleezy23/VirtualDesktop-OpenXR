@@ -37,7 +37,27 @@ def read_path(name):
     return path
 
 
-def validated_custom_runtime():
+# These host revisions advertise the same manifest schema despite different
+# setting contracts. Only expose optional controls for a verified binary.
+HOST_FEATURES = {
+    "cefeddce1e615ada347807dfe2e79d545a4e9e56ba2eeec2d2ba025859ff6d06": frozenset({"nr_weights"}),
+    "1713edcea80502d510d4ba6342e959a2ffd257604b95a61f8f8ed1d3068ed204": frozenset({"auto_fg"}),
+    "1b6598695dad107350d0ea73a64218ad36f532e5b0c5d817ecae2e170af4e7c4": frozenset({"nr_weights"}),
+    "e5282c12f29fdaf8be7e66837fce31cc31b24beca41abf50b5a78b1e70e29102": frozenset({"nr_weights"}),
+    "fd681397cc480116de3bda5cb153d50e5415e7a0ceab4b7d7e282409e4adcbaf": frozenset({"nr_weights"}),
+}
+
+# Auto has a separate variable-cadence module on the combined host.
+# The fixed-rate modules cannot substitute for it.
+AUTO_MODULES = {
+    "cefeddce1e615ada347807dfe2e79d545a4e9e56ba2eeec2d2ba025859ff6d06":
+        "03b0366842310e903358bcab9304a9bed5ddfcd4aecfa2ae133065378da29e75",
+    "fd681397cc480116de3bda5cb153d50e5415e7a0ceab4b7d7e282409e4adcbaf":
+        "03b0366842310e903358bcab9304a9bed5ddfcd4aecfa2ae133065378da29e75",
+}
+
+
+def _validated_host():
     path = read_path(CUSTOM_PATH_VALUE_NAME)
     if path is None:
         raise ValueError("Custom VDXR is not installed; managed runtime path is missing.")
@@ -54,7 +74,34 @@ def validated_custom_runtime():
         digest = hashlib.file_digest(host, "sha256").hexdigest()
     if metadata.get("host_sha256") != digest:
         raise ValueError("Custom VDXR host does not match its installed manifest hash.")
-    return path
+    return path, digest
+
+
+def validated_custom_runtime():
+    return _validated_host()[0]
+
+
+def host_features():
+    try:
+        host, digest = _validated_host()
+        redirect = read_path(REDIRECT_VALUE_NAME)
+        if redirect is None or os.path.normcase(os.path.normpath(redirect)) != os.path.normcase(os.path.normpath(host)):
+            return frozenset()
+        config = read_path(LAUNCH_TREES_CONFIG_VALUE_NAME)
+        if config is not None and not launch_trees.inspect_selection(config, CUSTOM_LABEL):
+            return frozenset()
+    except (ValueError, OSError):
+        return frozenset()
+    features = HOST_FEATURES.get(digest, frozenset())
+    expected = AUTO_MODULES.get(digest)
+    if expected:
+        try:
+            with host.with_name("vdxr-frame-generation-auto.dll").open("rb") as module:
+                if hashlib.file_digest(module, "sha256").hexdigest() == expected:
+                    return features | {"auto_fg"}
+        except OSError:
+            pass
+    return features
 
 
 def read_selection():
@@ -81,8 +128,6 @@ def write_selection(label):
     config = read_path(LAUNCH_TREES_CONFIG_VALUE_NAME)
     if config is not None:
         path = validated_custom_runtime() if label == CUSTOM_LABEL else read_path(CUSTOM_PATH_VALUE_NAME)
-        if path is None:
-            raise ValueError("The managed runtime path is missing.")
         return launch_trees.activate(config, label, path)
     if label == CUSTOM_LABEL:
         path = validated_custom_runtime()

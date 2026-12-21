@@ -18,10 +18,13 @@ if sys.platform == "win32":
 
 _LOCAL_DRIVES = {2, 3, 5, 6}  # Removable, fixed, optical, and RAM disk.
 _FILE_SHARE_READ = 1
+_FILE_SHARE_WRITE = 2
+_FILE_SHARE_DELETE = 4
 _FILE_LIST_DIRECTORY_OR_READ_DATA = 1
 _FILE_READ_ATTRIBUTES = 0x80
 _SYNCHRONIZE = 0x100000
-_READ_ACCESS = _FILE_LIST_DIRECTORY_OR_READ_DATA | _FILE_READ_ATTRIBUTES | _SYNCHRONIZE
+_TRAVERSE_ACCESS = _FILE_READ_ATTRIBUTES | _SYNCHRONIZE
+_READ_ACCESS = _FILE_LIST_DIRECTORY_OR_READ_DATA | _TRAVERSE_ACCESS
 _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 _OPEN_EXISTING = 3
@@ -100,7 +103,7 @@ def _verified_handle(handle, *, directory):
     return None
 
 
-def _open_volume_root(anchor):
+def _open_volume_root(anchor, *, enumerate_root):
     kernel, _ = _windows_files()
     if kernel.GetDriveTypeW(anchor) not in _LOCAL_DRIVES:
         return None
@@ -108,12 +111,13 @@ def _open_volume_root(anchor):
     if not kernel.GetVolumeNameForVolumeMountPointW(anchor, volume, len(volume)):
         return None
     # Resolve the drive letter once, then use the physical volume and handles.
-    root = kernel.CreateFileW(volume.value, _READ_ACCESS, _FILE_SHARE_READ, None, _OPEN_EXISTING,
+    access = _READ_ACCESS if enumerate_root else _TRAVERSE_ACCESS
+    root = kernel.CreateFileW(volume.value, access, _FILE_SHARE_READ, None, _OPEN_EXISTING,
                               _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT, None)
     return _verified_handle(root, directory=True)
 
 
-def _open_child(parent, name, *, directory):
+def _open_child(parent, name, *, directory, traverse_only=False):
     if not _ordinary_name(name):
         return None
     # Each call receives one name relative to the existing directory handle.
@@ -131,8 +135,11 @@ def _open_child(parent, name, *, directory):
     _, native = _windows_files()
     handle = wintypes.HANDLE()
     status = _IoStatusBlock()
-    if native.NtOpenFile(ctypes.byref(handle), _READ_ACCESS, ctypes.byref(attributes),
-                         ctypes.byref(status), _FILE_SHARE_READ, options) != 0:
+    # Pin traversed directories. Steam may keep its metadata open for updates.
+    access = _TRAVERSE_ACCESS if traverse_only else _READ_ACCESS
+    share = _FILE_SHARE_READ if directory else _FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE
+    if native.NtOpenFile(ctypes.byref(handle), access, ctypes.byref(attributes),
+                         ctypes.byref(status), share, options) != 0:
         return None
     return _verified_handle(handle.value, directory=directory)
 
@@ -177,7 +184,7 @@ class _LocalDirectory:
 
 
 @contextmanager
-def local_directory(path: Path):
+def local_directory(path: Path, *, traverse_only=False):
     """Yield a handle-backed directory with glob/iterdir, or None."""
     if (sys.platform != "win32" or not path.is_absolute() or not re.fullmatch(r"[A-Za-z]:", path.drive)
             or not all(_ordinary_name(part) for part in path.parts[1:])):
@@ -185,12 +192,13 @@ def local_directory(path: Path):
         return
     kernel, _ = _windows_files()
     with ExitStack() as handles:
-        handle = _open_volume_root(path.anchor)
-        for part in path.parts[1:]:
+        handle = _open_volume_root(path.anchor, enumerate_root=len(path.parts) == 1 and not traverse_only)
+        for index, part in enumerate(path.parts[1:], start=1):
             if handle is None:
                 break
             handles.callback(kernel.CloseHandle, handle)
-            handle = _open_child(handle, part, directory=True)
+            handle = _open_child(handle, part, directory=True,
+                                 traverse_only=traverse_only or index < len(path.parts) - 1)
         if handle is None:
             yield None
             return
@@ -209,7 +217,7 @@ def _file_size(kernel, handle):
 
 def is_local_file(path: Path) -> bool:
     """Return whether path names readable, nonempty local content."""
-    with local_directory(path.parent) as parent:
+    with local_directory(path.parent, traverse_only=True) as parent:
         if parent is None:
             return False
         handle = _open_child(parent._handle, path.name, directory=False)
@@ -226,7 +234,7 @@ def read_local_bytes(path: Path, limit: int) -> bytes | None:
     """Read a regular file through the same handle that was checked."""
     if limit < 0:
         return None
-    with local_directory(path.parent) as parent:
+    with local_directory(path.parent, traverse_only=True) as parent:
         if parent is None:
             return None
         handle = _open_child(parent._handle, path.name, directory=False)
@@ -234,7 +242,8 @@ def read_local_bytes(path: Path, limit: int) -> bytes | None:
             return None
         kernel, _ = _windows_files()
         try:
-            if not 0 <= _file_size(kernel, handle) <= limit:
+            size = _file_size(kernel, handle)
+            if not 0 <= size <= limit:
                 return None
             fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
             handle = None  # The CRT descriptor now owns the handle.
@@ -244,8 +253,8 @@ def read_local_bytes(path: Path, limit: int) -> bytes | None:
                 os.close(fd)
                 raise
             with stream:
-                data = stream.read(limit + 1)
-            return data if len(data) <= limit else None
+                data = stream.read(size + 1)
+            return data if len(data) == size else None
         except (OSError, OverflowError):
             return None
         finally:

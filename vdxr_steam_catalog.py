@@ -144,15 +144,28 @@ def _single(items):
     return next(iter(items)) if len(items) == 1 else None
 
 
-def _cached_app(clients, app_id):
-    folders = []
-    for client in clients:
-        cache = client / "appcache" / "librarycache" / app_id
-        with local_directory(cache) as directory:
+def _resolve_manifest(matches, clients):
+    # Two Steam installations can reference the same library. A different
+    # artwork cache alone is not conflicting evidence about a game's identity.
+    if len(matches) <= 1:
+        return _single(matches)
+    identity = _single({(title, app_id) for title, app_id, _ in matches})
+    if identity is None:
+        return None
+    title, app_id = identity
+    candidates = {cache for _, _, cache in matches}
+    folders = [client / "appcache" / "librarycache" / app_id for client in clients]
+    folders = [folder for folder in folders if folder in candidates]
+    return title, app_id, _first_cache(folders) or folders[0]
+
+
+def _first_cache(folders):
+    # The app ID has already been verified. Prefer the registered user client.
+    for folder in folders:
+        with local_directory(folder) as directory:
             if directory is not None:
-                folders.append(cache)
-    folder = _single(folders)
-    return (None, app_id, folder) if folder is not None else None
+                return folder
+    return None
 
 
 def steam_metadata(identities, *, frame_app_ids=None, steam_roots=None):
@@ -198,13 +211,14 @@ def steam_metadata(identities, *, frame_app_ids=None, steam_roots=None):
     for identity in targets.keys() - unscanned:
         hint = frame_ids.get(identity)
         matches = contained[identity]
-        metadata = _single(matches)
+        metadata = _resolve_manifest(matches, clients)
         if metadata is not None and (hint is None or hint == metadata[1]):
             result[identity] = metadata
         elif not matches and hint is not None:
-            metadata = _single(known_apps[hint])
+            metadata = _resolve_manifest(known_apps[hint], clients)
             if not known_apps[hint]:
-                metadata = _cached_app(clients, hint) or (None, hint, None)
+                cache = _first_cache(client / "appcache" / "librarycache" / hint for client in clients)
+                metadata = (None, hint, cache)
             if metadata is not None:
                 result[identity] = metadata
     return result

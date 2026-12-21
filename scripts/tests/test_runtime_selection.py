@@ -171,6 +171,55 @@ class RuntimeSelectionTests(unittest.TestCase):
                 runtime.write_selection(label)
         self.assertEqual(self.registry.writes, [])
 
+    def test_stock_recovery_with_missing_custom_runtime_value(self):
+        values = self.managed(redirected=True)
+        del values[runtime.CUSTOM_PATH_VALUE_NAME]
+        config = self.host.with_name("launch-trees.json")
+        values["launch_trees_config"] = (str(config), self.registry.REG_SZ)
+        with mock.patch.object(runtime.launch_trees, "activate", return_value=True) as activate:
+            self.assertTrue(runtime.write_selection(runtime.STOCK_LABEL))
+            activate.assert_called_once_with(config, runtime.STOCK_LABEL, None)
+            with self.assertRaises(ValueError):
+                runtime.write_selection(runtime.CUSTOM_LABEL)
+            self.assertEqual(activate.call_count, 1)
+
+    def test_optional_features_require_an_active_verified_host(self):
+        values = self.managed(redirected=True)
+        self.assertFalse(runtime.host_features())
+        with mock.patch.dict(runtime.HOST_FEATURES, {self.metadata["host_sha256"]: frozenset({"auto_fg"})}):
+            self.assertEqual(runtime.host_features(), {"auto_fg"})
+            del values[runtime.REDIRECT_VALUE_NAME]
+            self.assertFalse(runtime.host_features())
+            self.managed(redirected=True)
+            self.host.write_bytes(b"changed after verification")
+            self.assertFalse(runtime.host_features())
+
+    def test_auto_requires_its_own_module_without_disabling_weight_choices(self):
+        values = self.managed(redirected=True)
+        digest = self.metadata["host_sha256"]
+        module = self.host.with_name("vdxr-frame-generation-auto.dll")
+        good = b"variable cadence"
+        with mock.patch.dict(runtime.HOST_FEATURES, {digest: frozenset({"nr_weights"})}), \
+                mock.patch.dict(runtime.AUTO_MODULES, {digest: hashlib.sha256(good).hexdigest()}):
+            self.assertEqual(runtime.host_features(), {"nr_weights"})
+            module.write_bytes(b"fixed only")
+            self.assertEqual(runtime.host_features(), {"nr_weights"})
+            module.write_bytes(good)
+            self.assertEqual(runtime.host_features(), {"nr_weights", "auto_fg"})
+            del values[runtime.REDIRECT_VALUE_NAME]
+            self.assertFalse(runtime.host_features())
+            self.managed(redirected=True)
+            module.unlink()
+            self.assertEqual(runtime.host_features(), {"nr_weights"})
+        self.assertFalse(self.registry.writes)
+
+    def test_misaligned_launch_tree_disables_host_specific_features(self):
+        values = self.managed(redirected=True)
+        values["launch_trees_config"] = (str(self.host.with_name("config.json")), self.registry.REG_SZ)
+        with mock.patch.dict(runtime.HOST_FEATURES, {self.metadata["host_sha256"]: frozenset({"auto_fg"})}), \
+                mock.patch.object(runtime.launch_trees, "inspect_selection", return_value=False):
+            self.assertFalse(runtime.host_features())
+
     def test_managed_launch_tree_selection_uses_the_transaction_coordinator(self):
         values = self.managed(redirected=True)
         config = self.host.with_name("launch-trees.json")

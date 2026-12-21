@@ -202,6 +202,55 @@ class SpatialControlsTests(unittest.TestCase):
             destroy.assert_called_once()
         self.assertEqual(self.registry.writes, [])
 
+    def test_enable_repairs_malformed_processing_before_claiming_nr_is_on(self):
+        self.registry.values.update(DLSSNR_Enabled=(0, 4), DLSSNR_ProcessingResolution=(17, 4))
+        app = self.app()
+        self.assertFalse(app.processing_resolution_verified)
+        self.assertEqual(self.registry.writes, [])
+        app.enabled.set(True)
+        app.on_enabled_changed()
+        self.assertEqual(self.registry.values[SETTING], (100, 4))
+        self.assertTrue(app.processing_resolution_verified)
+        self.assertEqual(self.registry.writes[-1], ("DLSSNR_Enabled", 1, 4))
+        self.assertEqual(app.profile_store.load()[0]["DLSSNR_Enabled"], 1)
+
+    def test_processing_repair_failure_blocks_enable(self):
+        self.registry.values.update(DLSSNR_Enabled=(0, 4), DLSSNR_ProcessingResolution=("bad", 1))
+        app = self.app()
+        with mock.patch.object(gui, "write_processing_resolution", side_effect=PermissionError("denied")):
+            app.enabled.set(True)
+            app.on_enabled_changed()
+        self.assertFalse(app.enabled.get())
+        self.assertEqual(self.registry.values["DLSSNR_Enabled"], (0, 4))
+        self.assertIn("administrator", app.status.get().lower())
+
+    def test_enable_preserves_processing_repaired_externally(self):
+        self.registry.values.update(DLSSNR_Enabled=(0, 4), DLSSNR_ProcessingResolution=("bad", 1))
+        app = self.app()
+        self.registry.values[SETTING] = (85, 4)
+        app.enabled.set(True)
+        app.on_enabled_changed()
+        self.assertEqual(app.processing_resolution.get(), 85)
+        self.assertEqual(self.registry.values[SETTING], (85, 4))
+        self.assertNotIn(SETTING, [name for name, _, _ in self.registry.writes])
+
+    def test_enable_does_not_overwrite_a_processing_value_it_cannot_read(self):
+        self.registry.values.update(DLSSNR_Enabled=(0, 4), DLSSNR_ProcessingResolution=(85, 4))
+        query = self.registry.QueryValueEx
+
+        def unavailable(key, name):
+            if name == SETTING:
+                raise PermissionError("unreadable")
+            return query(key, name)
+
+        with mock.patch.object(self.registry, "QueryValueEx", side_effect=unavailable):
+            app = self.app()
+            app.enabled.set(True)
+            app.on_enabled_changed()
+            self.assertFalse(app.enabled.get())
+            self.assertFalse(self.registry.writes)
+            self.assertEqual(self.registry.values[SETTING], (85, 4))
+
     def test_explicit_enable_flushes_pending_processing_before_enabling(self):
         self.registry.values["DLSSNR_Enabled"] = (0, 4)
         app = self.app()

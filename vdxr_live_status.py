@@ -66,7 +66,7 @@ def parse_snapshot(data, pid, creation, executable):
         return None
     session = _channel(data[:256], SESSION, {
         'magic': (MAGIC,), 'schema': (1,), 'total_bytes': (768,), 'process_id': (pid,),
-        'creation_filetime': (creation,), 'lifecycle': (1,), 'configured_fg_mode': (0, 2, 3, 4),
+        'creation_filetime': (creation,), 'lifecycle': (1,), 'configured_fg_mode': (0, 2, 3, 4, 5),
         'configured_backend': (0, 1), 'configured_depth_mode': (0, 1, 2),
         'graphics_api': (0, 11, 12, 13, 14)})
     if not session or not session['session_id']:
@@ -294,9 +294,11 @@ def pending_changes(sample, requested):
     if requested is None:
         return {'restart': None, 'nr': None}
     session, producer = sample.session, sample.producer
-    restart = any(requested.get(setting) != session[field] for setting, field in (
-        ('FrameGenerationMode', 'configured_fg_mode'), ('FrameGenerationBackend', 'configured_backend'),
-        ('FrameGenerationDepthMode', 'configured_depth_mode')))
+    fg_fields = (('FrameGenerationMode', 'configured_fg_mode'), ('FrameGenerationBackend', 'configured_backend'),
+                 ('FrameGenerationDepthMode', 'configured_depth_mode'))
+    restart = None
+    if all(setting in requested for setting, _ in fg_fields):
+        restart = any(requested[setting] != session[field] for setting, field in fg_fields)
     nr_fields = (('DLSSNR_Enabled', 'latest_nr_enabled'), ('FoveationSize', 'coverage_percent'),
                  ('DLSSNR_ProcessingResolution', 'processing_percent'), ('DLSSNR_Style', 'style'),
                  ('DLSSNR_Intensity', 'intensity_percent'), ('DLSSNR_LocalToneStrength', 'local_tone_percent'),
@@ -366,7 +368,13 @@ class StatusWorker:
         self.stop_event.set()  # Do not join a worker on Tk's close path.
 
 
-def describe(observation, stock=False):
+def _fg_label(mode):
+    if mode is None:
+        return 'unavailable'
+    return 'Auto' if mode == 5 else str(mode or 'off')
+
+
+def describe(observation, stock=False, *, auto_available=None):
     """Compact display wording keeps observed work separate from saved requests."""
     if observation is None:
         return ('Stock selected · custom live telemetry unavailable' if stock else
@@ -387,7 +395,7 @@ def describe(observation, stock=False):
     backend = ('NVIDIA', 'FidelityFX')[session['configured_backend']]
     depth = ('Standard', 'Depth assist', 'Reconstruction')[session['configured_depth_mode']]
     fg = session['configured_fg_mode']
-    configured = f'Configured FG {fg if fg else "off"} · {backend} · {depth}'
+    configured = f'Configured FG {_fg_label(fg)} · {backend} · {depth}'
     if producer is None:
         observed = 'Effective NR/FG settings unavailable'
         guides = 'Guides provided to FG unavailable'
@@ -409,9 +417,12 @@ def describe(observation, stock=False):
     if requested is None:
         requested_label = 'Running EXE saved requests unavailable'
     else:
-        requested_label = (f'Saved running EXE: NR {"on" if requested.get("DLSSNR_Enabled") else "off"}'
-                           f' · FG {requested.get("FrameGenerationMode", "unavailable") or "off"}')
-        requested_label += ' · FG restart pending' if pending['restart'] else ' · FG startup request matches'
+        nr = {1: 'on', 0: 'off'}.get(requested.get('DLSSNR_Enabled'), 'unavailable')
+        requested_label = f'Saved running EXE: NR {nr} · FG {_fg_label(requested.get("FrameGenerationMode"))}'
+        if requested.get('FrameGenerationMode') == 5 and auto_available is False and fg != 5:
+            requested_label += ' · Auto unavailable on selected runtime'
+        elif pending['restart'] is not None:
+            requested_label += ' · FG restart pending' if pending['restart'] else ' · FG startup request matches'
         if pending['nr']:
             requested_label += ' · NR pending next real frame'
     return '\n'.join((f'{api} · {refresh_label} · read-only', configured,

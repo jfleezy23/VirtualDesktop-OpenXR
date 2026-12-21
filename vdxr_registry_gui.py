@@ -30,12 +30,14 @@ VALUE_MAXIMUMS = (2, 100, 100, 100, 100, 100)
 VALUE_DEFAULTS = (0, 100, 20, 70, 50, 100)
 VALUE_LABELS = ("NR style (0–2)", "NR strength", "Local tone", "Structure detail", "Skin detail", "NR coverage (%)")
 FRAME_GENERATION_VALUE_NAME = "FrameGenerationMode"
-FRAME_GENERATION_MODES = {"Off": 0, "OFXR 2×": 2, "OFXR 3×": 3, "OFXR 4×": 4}
+AUTO_LABEL = "Auto (experimental)"
+FRAME_GENERATION_MODES = {"Off": 0, "OFXR 2×": 2, "OFXR 3×": 3, "OFXR 4×": 4, AUTO_LABEL: 5}
 FRAME_GENERATION_BACKEND_NAME = "FrameGenerationBackend"
 FRAME_GENERATION_BACKENDS = {"NVIDIA (default)": 0, "FidelityFX (full resolution)": 1}
 FRAME_GENERATION_DEPTH_MODE_NAME = "FrameGenerationDepthMode"
 FRAME_GENERATION_DEPTH_MODES = {"Standard": 0, "Depth assist": 1, "Depth reconstruction (experimental)": 2}
 NVIDIA_FLOW_PRESETS = {"Fast": 1, "Medium": 0, "Slow": 2}
+NR_WEIGHT_CHOICES = {"Stock B": 0, "StrongB NBA": 1, "StrongB FF7R": 2, "FP8 Two-pass-in-one": 3}
 
 IMAGE_SETTINGS = {
     "sharpen": ("CAS sharpening", 0, 0),
@@ -280,13 +282,15 @@ def read_frame_generation_mode():
     except FileNotFoundError:
         return 0
     if kind != winreg.REG_DWORD or value not in FRAME_GENERATION_MODES.values():
-        raise ValueError("Invalid saved frame-generation setting; select Off, OFXR 2×, OFXR 3× or OFXR 4×.")
+        raise ValueError("Invalid saved frame-generation setting. Choose a supported mode.")
     return value
 
 
 def write_frame_generation_mode(value):
     if value not in FRAME_GENERATION_MODES.values():
         raise ValueError("Unsupported frame-generation mode")
+    if value == 5 and "auto_fg" not in runtime_selection.host_features():
+        raise ValueError("Auto FG is unavailable on the installed runtime.")
     with winreg.CreateKeyEx(
         winreg.HKEY_LOCAL_MACHINE, REGISTRY_PATH, 0,
         winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY,
@@ -316,7 +320,7 @@ def relaunch_as_admin():
         raise OSError(f"Could not request administrator access (error {result}).")
 
 
-def read_nr_value(name, default, maximum, errors):
+def read_nr_value(name, default, maximum, errors, *, strict_read=False):
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, REGISTRY_PATH, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
             value, kind = winreg.QueryValueEx(key, name)
@@ -325,6 +329,8 @@ def read_nr_value(name, default, maximum, errors):
             errors.append("NR coverage is not saved; showing 100%. Toggle NR off/on to apply displayed defaults.")
         return default
     except OSError:
+        if strict_read:
+            raise
         errors.append(f"Cannot read {name}; showing its default.")
         return default
     if kind != winreg.REG_DWORD or not isinstance(value, int) or not 0 <= value <= maximum:
@@ -343,9 +349,9 @@ def read_enabled(errors=None):
     return bool(read_nr_value(ENABLE_VALUE_NAME, 0, 1, [] if errors is None else errors))
 
 
-def read_processing_resolution(errors=None):
+def read_processing_resolution(errors=None, *, strict_read=False):
     errors = [] if errors is None else errors
-    value = read_nr_value(PROCESSING_RESOLUTION_VALUE_NAME, 100, 100, errors)
+    value = read_nr_value(PROCESSING_RESOLUTION_VALUE_NAME, 100, 100, errors, strict_read=strict_read)
     if value < 50:
         errors.append("Invalid saved NR processing resolution; showing native 100%.")
         return 100
@@ -406,8 +412,15 @@ class VDXRRegistryApp:
         self.cover_images = {}
         self.game_picker = None
         self.profile_executable = None
-        self.profile_dirty = False
+        self.saved_profile_draft = None
+        self.weights_touched = False
+        self.nr_weights_changed = False
         self.profile_valid = True
+        self.profile_reset_allowed = True
+        self.profile_fg_invalid = False
+        self.profile_nr_invalid = False
+        self.invalid_options = set()
+        self.repaired_options = set()
         errors = []
         self.saved_enabled = read_enabled(errors)
         self.load_processing_resolution(errors)
@@ -436,6 +449,7 @@ class VDXRRegistryApp:
         right.columnconfigure(0, weight=1)
 
         self.live_observations = []
+        self.live_note = ""
         self.live_selected_identity = None
         self.live_explicit_selection = False
         self.live_poll_id = None
@@ -467,6 +481,7 @@ class VDXRRegistryApp:
         except (ValueError, OSError) as error:
             self.saved_runtime_selection = runtime_selection.OTHER_LABEL
             errors.append(f"Runtime selection error: {error}")
+        self.features = self.selected_features()
         self.runtime_selection = tk.StringVar(value=self.saved_runtime_selection)
         runtime_selector = ttk.Combobox(
             runtime, textvariable=self.runtime_selection, values=runtime_selection.CHOICES,
@@ -516,7 +531,7 @@ class VDXRRegistryApp:
             command=self.on_enabled_changed,
         )
         self.nr_toggle.grid(row=0, column=1, sticky="e")
-        ttk.Label(nr, text="Saved NR changes apply during play", style="Live.TLabel").grid(
+        ttk.Label(nr, text="NR sliders apply during play", style="Live.TLabel").grid(
             row=1, column=0, columnspan=3, sticky="w", pady=(0, 8)
         )
 
@@ -577,15 +592,25 @@ class VDXRRegistryApp:
         ttk.Label(nr, textvariable=self.processing_resolution, style="Value.TLabel", width=3, anchor="e").grid(
             row=8, column=2, sticky="e", padx=(14, 0)
         )
-        ttk.Label(nr, text="Both percentages scale linear dimensions. Native processing 100%; try 80%.\n"
-                  "Combined coverage + processing requires an updated custom runtime.",
+        ttk.Label(nr, text="Both percentages scale width and height. Reduced processing with "
+                  "partial coverage adds a transition inside the coverage area.",
                   style="Hint.TLabel", wraplength=460).grid(
             row=9, column=0, columnspan=3, sticky="w", pady=(10, 0)
         )
-        ttk.Label(nr, text="Reduced processing with partial coverage adds an automatic inside transition;\n"
-                  "the fully enhanced center is smaller.",
+        ttk.Label(nr, text="NR model weights", style="Card.TLabel").grid(
+            row=10, column=0, sticky="w", pady=(10, 0)
+        )
+        self.nr_weights = tk.StringVar(value="Stock B")
+        self.nr_weights_selector = ttk.Combobox(
+            nr, textvariable=self.nr_weights, values=tuple(NR_WEIGHT_CHOICES),
+            state="disabled", width=23, style="Dark.TCombobox",
+        )
+        self.nr_weights_selector.grid(row=10, column=1, columnspan=2, sticky="ew", pady=(10, 0))
+        self.nr_weights_selector.bind("<<ComboboxSelected>>", self.on_nr_weights_changed)
+        self.weight_note = tk.StringVar()
+        ttk.Label(nr, textvariable=self.weight_note,
                   style="Hint.TLabel", wraplength=460).grid(
-            row=10, column=0, columnspan=3, sticky="w", pady=(6, 0)
+            row=11, column=0, columnspan=3, sticky="w", pady=(4, 0)
         )
 
         fg_panel = RoundedPanel(left)
@@ -731,7 +756,7 @@ class VDXRRegistryApp:
         self.live_poll_id = None
         result = self.live_worker.latest()
         if result is not None:
-            self.live_observations, note = result
+            self.live_observations, self.live_note = result
             labels = tuple(live_status.session_label(item.snapshot) for item in self.live_observations)
             self.live_selector.configure(values=labels, state="readonly" if labels else "disabled")
             identities = {item.snapshot.identity for item in self.live_observations}
@@ -742,8 +767,6 @@ class VDXRRegistryApp:
                 default = live_status.choose_session(self.live_observations)
                 self.live_selected_identity = default.snapshot.identity if default else None
             self.render_live_status()
-            if not labels and self.saved_runtime_selection != runtime_selection.STOCK_LABEL:
-                self.live_text.set(note + " · live activity unavailable")
         self.live_poll_id = self.root.after(250, self.poll_live_status)
 
     def on_live_session_changed(self, _event=None):
@@ -760,8 +783,13 @@ class VDXRRegistryApp:
             self.live_selection.set(live_status.session_label(selected.snapshot))
         else:
             self.live_selection.set("No active custom live session")
-        self.live_text.set(live_status.describe(selected,
-            stock=self.saved_runtime_selection == runtime_selection.STOCK_LABEL))
+        stock = self.saved_runtime_selection == runtime_selection.STOCK_LABEL
+        if not self.live_observations and self.live_note and not stock:
+            self.live_text.set(self.live_note + " · live activity unavailable")
+        else:
+            auto_available = ("auto_fg" in self.features if self.saved_runtime_selection == runtime_selection.CUSTOM_LABEL
+                              else None)
+            self.live_text.set(live_status.describe(selected, stock=stock, auto_available=auto_available))
 
     def stop_live_status(self):
         if self.live_worker is not None:
@@ -1000,11 +1028,20 @@ class VDXRRegistryApp:
         self.scope_selection.set(executable or "Globals")
         self.update_scope_title()
         self.reset_button.configure(text="Reset game profile" if executable else "Reset NR settings")
-        self.profile_dirty = False
+        self.saved_profile_draft = None
+        self.weights_touched = False
+        self.nr_weights_changed = False
         self.profile_valid = True
+        self.profile_reset_allowed = True
+        self.profile_fg_invalid = False
+        self.profile_nr_invalid = False
+        self.invalid_options.clear()
+        self.repaired_options.clear()
         errors = []
         self.updating = True
         flow_preset = game_profiles.DEFAULTS[game_profiles.NVIDIA_FLOW_PRESET]
+        nr_weights = game_profiles.DEFAULTS[game_profiles.NR_WEIGHTS]
+        self.saved_weights_source = "default"
         try:
             if executable is None:
                 # Preserve existing global autosave semantics and displayed defaults.
@@ -1012,9 +1049,14 @@ class VDXRRegistryApp:
                 self.saved_values = read_values(errors)
                 self.load_processing_resolution(errors)
                 try:
-                    mode, backend = read_frame_generation_mode(), read_frame_generation_backend()
+                    mode = read_frame_generation_mode()
                 except (OSError, ValueError) as error:
-                    mode, backend = 0, 0
+                    mode = 0
+                    errors.append(str(error))
+                try:
+                    backend = read_frame_generation_backend()
+                except (OSError, ValueError) as error:
+                    backend = 0
                     errors.append(str(error))
                 try:
                     depth_mode = read_frame_generation_depth_mode()
@@ -1028,7 +1070,18 @@ class VDXRRegistryApp:
                 except (OSError, ValueError) as error:
                     values, sources = game_profiles.DEFAULTS.copy(), {}
                     self.profile_valid = False
-                    errors.append(f"Profile rejected: {error} Reset profile to inherit globals before saving.")
+                    self.profile_reset_allowed = isinstance(error, game_profiles.MissingProfileIdentity)
+                    errors.append(f"Profile rejected: {error}")
+                self.invalid_options = {name for name in (FRAME_GENERATION_DEPTH_MODE_NAME,
+                                                           game_profiles.NVIDIA_FLOW_PRESET)
+                                        if sources.get(name) == "invalid"}
+                self.profile_fg_invalid = any(
+                    sources.get(name) == "invalid" for name in game_profiles.REQUIRED_FG_SETTINGS
+                )
+                self.profile_nr_invalid = any(
+                    sources.get(name) == "invalid" for name in game_profiles.REQUIRED_NR_SETTINGS
+                )
+                self.saved_weights_source = sources.get(game_profiles.NR_WEIGHTS, "default")
                 self.saved_enabled = bool(values[ENABLE_VALUE_NAME])
                 self.saved_values = [values[name] for name in VALUE_NAMES]
                 self.saved_processing_resolution = values[PROCESSING_RESOLUTION_VALUE_NAME]
@@ -1036,10 +1089,14 @@ class VDXRRegistryApp:
                 mode, backend = values[FRAME_GENERATION_VALUE_NAME], values[FRAME_GENERATION_BACKEND_NAME]
                 depth_mode = values[FRAME_GENERATION_DEPTH_MODE_NAME]
                 flow_preset = values[game_profiles.NVIDIA_FLOW_PRESET]
+                nr_weights = values[game_profiles.NR_WEIGHTS]
                 overrides = sum(source == "profile" for source in sources.values())
                 inherited = sum(source in ("global", "default") for source in sources.values())
                 feedback = (f"{overrides} game overrides · {inherited} inherited from globals/defaults."
-                            if self.profile_valid else "Profile rejected · reset overrides to recover.")
+                            if self.profile_valid else "Incomplete profile · reset to inherit global settings."
+                            if self.profile_reset_allowed else "Profile unavailable · editing and reset blocked.")
+                if self.profile_required_settings_invalid:
+                    feedback += " Invalid settings block a full profile save."
                 if edition := edition_labels(self.game_entries.values()).get(executable):
                     feedback = f"{edition} · {feedback}"
                 self.scope_feedback.set(feedback)
@@ -1056,8 +1113,11 @@ class VDXRRegistryApp:
             self.frame_generation_backend.set(self.saved_frame_generation_backend)
             self.frame_generation_depth_mode.set(self.saved_frame_generation_depth_mode)
             self.nvidia_flow_preset.set(next(label for label, value in NVIDIA_FLOW_PRESETS.items() if value == flow_preset))
+            self.saved_nr_weights = next(label for label, value in NR_WEIGHT_CHOICES.items() if value == nr_weights)
+            self.nr_weights.set(self.saved_nr_weights)
+            if executable is not None:
+                self.saved_profile_draft = self.game_profile_draft()
             self.update_depth_mode_feedback()
-            self.save_profile_button.configure(state="normal" if executable is not None and self.profile_valid else "disabled")
             self.refresh_image_controls(errors)
             self.update_runtime_controls()
             self.status.set("; ".join(errors) or ("Showing effective game settings · missing values inherit globals/defaults."
@@ -1066,21 +1126,11 @@ class VDXRRegistryApp:
             self.updating = False
         return True
 
-    def stage_profile_change(self):
-        if self.profile_executable is None:
-            return False
-        if not self.profile_valid:
-            self.status.set("Profile rejected · Save is blocked. Reset malformed overrides before editing.")
-            return True
-        if not self.updating:
-            self.profile_dirty = True
-            self.set_slider_state()
-            self.status.set("Unsaved game profile · Save applies NR during play; FG changes require a game restart.")
-        return True
+    @property
+    def profile_required_settings_invalid(self):
+        return self.profile_fg_invalid or self.profile_nr_invalid
 
-    def save_profile(self):
-        if self.saved_runtime_selection != runtime_selection.CUSTOM_LABEL or self.profile_executable is None or not self.profile_valid:
-            return False
+    def game_profile_draft(self):
         values = {name: variable.get() for name, variable in zip(VALUE_NAMES, self.variables)}
         values.update({ENABLE_VALUE_NAME: int(self.enabled.get()),
                        PROCESSING_RESOLUTION_VALUE_NAME: self.processing_resolution.get(),
@@ -1088,12 +1138,90 @@ class VDXRRegistryApp:
                        FRAME_GENERATION_BACKEND_NAME: FRAME_GENERATION_BACKENDS[self.frame_generation_backend.get()],
                        FRAME_GENERATION_DEPTH_MODE_NAME: FRAME_GENERATION_DEPTH_MODES.get(self.frame_generation_depth_mode.get()),
                        game_profiles.NVIDIA_FLOW_PRESET: NVIDIA_FLOW_PRESETS.get(self.nvidia_flow_preset.get())})
+        return values
+
+    @property
+    def profile_settings_changed(self):
+        return self.saved_profile_draft is not None and self.game_profile_draft() != self.saved_profile_draft
+
+    @property
+    def profile_dirty(self):
+        return self.profile_valid and (self.profile_settings_changed or self.nr_weights_changed or bool(self.repaired_options))
+
+    def stage_profile_change(self, *, weights=False, option=None):
+        if self.profile_executable is None:
+            return False
+        if not self.profile_valid:
+            self.status.set("Profile unavailable · editing is blocked.")
+            return True
+        if self.profile_required_settings_invalid and not weights:
+            return True
+        if not self.updating:
+            if option in self.invalid_options:
+                self.repaired_options.add(option)
+            if weights:
+                explicit_default = (not self.weights_touched and
+                                    self.saved_weights_source in ("default", "invalid"))
+                changed = self.nr_weights.get() != self.saved_nr_weights
+                self.nr_weights_changed = changed or explicit_default or (
+                    self.nr_weights_changed and self.saved_weights_source == "invalid"
+                )
+                self.weights_touched = True
+            self.set_slider_state()
+            if self.profile_dirty:
+                self.status.set("Unsaved game profile · Restart the game after saving FG or NR model weights.")
+            else:
+                self.status.set("Game profile matches the saved settings.")
+        return True
+
+    def on_nr_weights_changed(self, _event=None):
+        if self.nr_weights_selector.instate(("readonly", "!disabled")):
+            self.stage_profile_change(weights=True)
+
+    def save_profile(self):
+        if self.saved_runtime_selection != runtime_selection.CUSTOM_LABEL or self.profile_executable is None or not self.profile_valid:
+            return False
+        weights_only = self.nr_weights_changed and not self.profile_settings_changed
+        if self.profile_required_settings_invalid and not weights_only:
+            return False
+        if self.weights_touched and not self.profile_dirty:
+            self.status.set("Game profile matches the saved settings.")
+            return True
+        # An explicit repair of a displayed default counts even when the number
+        # didn't change. A weight-only comparison must preserve inheritance.
+        values = self.game_profile_draft()
+        if not self.profile_settings_changed and (weights_only or self.repaired_options):
+            values = {name: values[name] for name in self.repaired_options}
+        for name in self.invalid_options - self.repaired_options:
+            values.pop(name, None)
+        if self.nr_weights_changed:
+            values[game_profiles.NR_WEIGHTS] = NR_WEIGHT_CHOICES.get(self.nr_weights.get())
+        # Old and new hosts can share settings. Don't materialize a saved or
+        # inherited Auto request on a host that doesn't understand it.
+        if (values.get(FRAME_GENERATION_VALUE_NAME) == 5 and "auto_fg" not in self.features
+                and self.saved_frame_generation == AUTO_LABEL):
+            del values[FRAME_GENERATION_VALUE_NAME]
+        required = set()
+        if values.get(FRAME_GENERATION_VALUE_NAME) == 5:
+            required.add("auto_fg")
+        if self.nr_weights_changed:
+            required.add("nr_weights")
+        if required:
+            current = self.selected_features()
+            if not required.issubset(self.features & current):
+                self.status.set("Runtime support changed. Discard this draft and reopen Controls to refresh the options.")
+                return False
         try:
-            # Save locks the complete displayed setup, including inherited values.
             self.profile_store.save(self.profile_executable, values)
             self.load_scope(self.profile_executable)
             self.refresh_profile_choices()
-            self.status.set("Game setup saved and locked · NR applies during play; restart game for FG changes.")
+            if not self.profile_valid:
+                self.status.set(f"Write completed, but the profile could not be reloaded. {self.status.get()}")
+                return False
+            if self.profile_required_settings_invalid:
+                self.status.set(f"NR model weights saved for next launch. {self.status.get()}")
+            else:
+                self.status.set("Game setup saved · Restart the game to apply FG or NR model weights.")
             return True
         except (OSError, ValueError) as error:
             self.status.set(f"Game profile save error: {error}. Some values may have been written; reload the scope to verify.")
@@ -1131,20 +1259,41 @@ class VDXRRegistryApp:
                 self.status.set(f"Saved {selection} for the next game launch. Virtual Desktop restarted; reconnect the headset.")
             else:
                 self.status.set(f"Saved {selection} for the next game launch. Keep VDXR selected in Streamer.")
+        self.features = self.selected_features()
         self.update_runtime_controls()
+
+    def selected_features(self):
+        if self.saved_runtime_selection == runtime_selection.CUSTOM_LABEL:
+            return runtime_selection.host_features()
+        return frozenset()
 
     def update_runtime_controls(self):
         self.render_live_status()
         custom = self.saved_runtime_selection == runtime_selection.CUSTOM_LABEL
+        can_edit = custom and self.profile_valid and not self.profile_required_settings_invalid
+        auto = custom and "auto_fg" in self.features
+        weights = custom and "nr_weights" in self.features
+        self.fg_selector.configure(values=tuple(label for label in FRAME_GENERATION_MODES if auto or label != AUTO_LABEL))
         for widget, state in ((self.nr_toggle, "normal"), (self.fg_selector, "readonly"),
-                              (self.backend_selector, "readonly"), (self.depth_mode_selector, "readonly"),
-                              (self.reset_button, "normal"), (self.add_profile_button, "normal")):
-            widget.configure(state=state if custom else "disabled")
-        self.save_profile_button.configure(
-            state="normal" if custom and self.profile_executable is not None and self.profile_valid else "disabled")
+                              (self.backend_selector, "readonly"), (self.depth_mode_selector, "readonly")):
+            widget.configure(state=state if can_edit else "disabled")
+        self.reset_button.configure(state="normal" if custom and self.profile_reset_allowed else "disabled")
+        self.add_profile_button.configure(state="normal" if custom else "disabled")
+        self.nr_weights_selector.configure(
+            state="readonly" if weights and self.profile_executable is not None and self.profile_valid else "disabled")
+        if weights and self.profile_required_settings_invalid:
+            self.weight_note.set("You can still save NR model weights independently.")
+        elif weights:
+            self.weight_note.set("Alternate weights require local files. Applies next game launch.")
+        elif auto:
+            self.weight_note.set("This runtime uses Stock B. Saved weight choices are retained.")
+        else:
+            self.weight_note.set("Weight selection unavailable for this runtime. Saved choices are retained.")
         self.update_nvidia_flow_preset_state()
         if custom:
             message = "NR and frame generation controls apply to Custom VDXR."
+            if not auto and self.frame_generation.get() == AUTO_LABEL:
+                message = "Saved Auto FG is unavailable on this runtime. Select a fixed mode to use FG."
         elif self.saved_runtime_selection == runtime_selection.STOCK_LABEL:
             message = "Stock VDXR does not support NR or frame generation. Your Custom settings are retained."
         else:
@@ -1178,6 +1327,7 @@ class VDXRRegistryApp:
         return (self.saved_runtime_selection == runtime_selection.CUSTOM_LABEL
                 and self.profile_executable is not None
                 and self.profile_valid
+                and not self.profile_required_settings_invalid
                 and FRAME_GENERATION_BACKENDS.get(self.frame_generation_backend.get()) == 0)
 
     def update_nvidia_flow_preset_state(self):
@@ -1185,7 +1335,7 @@ class VDXRRegistryApp:
 
     def on_nvidia_flow_preset_changed(self, _event=None):
         if self.can_edit_nvidia_flow_preset():
-            self.stage_profile_change()
+            self.stage_profile_change(option=game_profiles.NVIDIA_FLOW_PRESET)
 
     def update_depth_mode_feedback(self):
         mode = self.frame_generation_depth_mode.get()
@@ -1200,7 +1350,7 @@ class VDXRRegistryApp:
         self.depth_mode_feedback.set(message)
 
     def on_frame_generation_depth_mode_changed(self, _event=None):
-        if self.stage_profile_change():
+        if self.stage_profile_change(option=FRAME_GENERATION_DEPTH_MODE_NAME):
             self.update_depth_mode_feedback()
             return
         selection = self.frame_generation_depth_mode.get()
@@ -1219,6 +1369,7 @@ class VDXRRegistryApp:
 
     def on_frame_generation_changed(self, _event=None):
         if self.stage_profile_change():
+            self.update_runtime_controls()
             return
         selection = self.frame_generation.get()
         try:
@@ -1228,20 +1379,27 @@ class VDXRRegistryApp:
             self.status.set("Administrator access is required to save frame generation.")
         except (OSError, ValueError, KeyError) as error:
             self.frame_generation.set(self.saved_frame_generation)
+            if selection == AUTO_LABEL:
+                self.features = self.selected_features()
             self.status.set(f"Frame-generation setting error: {error}")
         else:
             self.saved_frame_generation = selection
             self.status.set(f"Saved {selection}; restart the game.")
+        self.update_runtime_controls()
 
-    def load_processing_resolution(self, errors):
+    def load_processing_resolution(self, errors, *, strict_read=False):
         read_errors = []
-        self.saved_processing_resolution = read_processing_resolution(read_errors)
+        self.saved_processing_resolution = read_processing_resolution(read_errors, strict_read=strict_read)
         # Keep read warnings honest without gating independent coverage edits.
         self.processing_resolution_verified = not read_errors
         errors.extend(read_errors)
 
     def set_slider_state(self):
-        active = self.enabled.get() and self.saved_runtime_selection == runtime_selection.CUSTOM_LABEL
+        custom = self.saved_runtime_selection == runtime_selection.CUSTOM_LABEL
+        active = self.enabled.get() and custom and self.profile_valid and not self.profile_required_settings_invalid
+        save_available = (custom and self.profile_executable is not None and self.profile_valid
+                          and (not self.profile_required_settings_invalid or self.nr_weights_changed))
+        self.save_profile_button.configure(state="normal" if save_available else "disabled")
         for slider in [*self.slider_widgets, self.processing_resolution_slider]:
             slider.configure(state=tk.NORMAL if active else tk.DISABLED,
                              background="#B2C4FF" if active else "#626A78",
@@ -1252,6 +1410,10 @@ class VDXRRegistryApp:
             return
         try:
             if self.enabled.get():
+                # Recheck a previously invalid value before enabling. Respect an
+                # external repair and never overwrite a value we cannot read.
+                if not self.processing_resolution_verified and self.processing_resolution_save_id is None:
+                    self.refresh_processing_resolution(strict_read=True)
                 # Persist the displayed coverage before explicitly enabling NR.
                 self.cancel_foveation_save()
                 if not self.save_foveation_size(self.variables[-1]):
@@ -1264,8 +1426,7 @@ class VDXRRegistryApp:
                         self.enabled.set(self.saved_enabled)
                         self.set_slider_state()
                         return
-                if self.processing_resolution_save_id is not None:
-                    self.cancel_processing_resolution_save()
+                if self.processing_resolution_save_id is not None or not self.processing_resolution_verified:
                     if not self.save_processing_resolution():
                         self.enabled.set(self.saved_enabled)
                         self.set_slider_state()
@@ -1286,11 +1447,16 @@ class VDXRRegistryApp:
 
     def reset_defaults(self):
         if self.profile_executable is not None:
+            if not self.profile_reset_allowed:
+                return
             try:
                 self.profile_store.reset(self.profile_executable)
                 self.load_scope(self.profile_executable)
                 self.refresh_profile_choices()
-                self.status.set("Game overrides reset · inheriting globals/defaults; restart game for FG changes.")
+                if not self.profile_valid or self.profile_required_settings_invalid:
+                    self.status.set(f"Game overrides reset. {self.status.get()}")
+                else:
+                    self.status.set("Game overrides reset · Restart the game to apply FG or NR model weights.")
             except (OSError, ValueError) as error:
                 self.status.set(f"Profile reset error: {error}")
             return
@@ -1418,10 +1584,10 @@ class VDXRRegistryApp:
             self.root.after_cancel(self.processing_resolution_save_id)
             self.processing_resolution_save_id = None
 
-    def refresh_processing_resolution(self, errors=None):
+    def refresh_processing_resolution(self, errors=None, *, strict_read=False):
         self.cancel_processing_resolution_save()
         read_errors = []
-        self.load_processing_resolution(read_errors)
+        self.load_processing_resolution(read_errors, strict_read=strict_read)
         if errors is not None:
             errors.extend(read_errors)
         elif read_errors:

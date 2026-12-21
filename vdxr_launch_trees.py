@@ -78,10 +78,11 @@ def _load(config_path, platform, label):
             raise ValueError("Stock manifests must be independent of the original Custom manifests")
         if not _same(platform.resolve(stock / "Software"), platform.resolve(custom / "Software")):
             raise ValueError("Stock Software must resolve to the original Custom Software directory")
-    for name in ("streamer_path", "custom_runtime_path"):
-        if not _path(config[name]).is_file():
-            raise ValueError("A configured Streamer or Custom runtime file is missing")
-    if Path(config["custom_runtime_path"]).name.casefold() != "virtualdesktop-openxr.dll":
+    # A damaged Custom install must not strand a user on that runtime.
+    custom_host = _path(config["custom_runtime_path"])
+    if not _path(config["streamer_path"]).is_file() or (label == CUSTOM_LABEL and not custom_host.is_file()):
+        raise ValueError("A configured Streamer or Custom runtime file is missing")
+    if custom_host.name.casefold() != "virtualdesktop-openxr.dll":
         raise ValueError("The configured Custom runtime must be virtualdesktop-openxr.dll")
     if not isinstance(config["settings_registry_path"], str) or \
             config["settings_registry_path"].casefold() != r"software\virtualdesktop-openxr" or config.get("redirect_name") != "redirect_to":
@@ -149,9 +150,10 @@ def _merge(data, patch, counterpart):
             raise ValueError("Launch cache section must be an object")
         for key, record in records.items():
             other = counterpart[section][key]
-            if section == "SteamProductInfos" and record["present"] and other["present"] and \
+            # Preserve vendor edits in existing entries. A missing record needs the full template.
+            if section == "SteamProductInfos" and key in target and record["present"] and other["present"] and \
                     isinstance(record["value"], dict) and isinstance(other["value"], dict):
-                current = target.setdefault(key, {})
+                current = target[key]
                 if not isinstance(current, dict):
                     raise ValueError("Owned Steam product record must be an object")
                 desired, alternate = record["value"], other["value"]
@@ -277,7 +279,8 @@ def _activate(config_path, selection_label, custom_runtime_path, *, platform=Non
     with platform.mutex():
         config = _load(config_path, platform, selection_label)
         targets = _targets(config, selection_label)
-        if not _same(_path(custom_runtime_path), config["custom_runtime_path"]):
+        if (selection_label == CUSTOM_LABEL or custom_runtime_path is not None) and not _same(
+                _path(custom_runtime_path), config["custom_runtime_path"]):
             raise ValueError("Custom runtime path does not match the protected launch-tree configuration")
         keys = _registry(config)
         redirect = platform.read_value(*keys[1])

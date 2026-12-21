@@ -32,6 +32,37 @@ class LiveTests(unittest.TestCase):
     def parse(self, data=None):
         return live.parse_snapshot(data or fixture(), 42, 123, r'C:\Steam\Game\Game.exe')
 
+    def test_auto_session_shows_actual_multiplier_and_saved_policy(self):
+        sample = self.parse(fixture(**{'0_8': 5}))
+        self.assertIsNotNone(sample)
+        requested = {'FrameGenerationMode': 5, 'FrameGenerationBackend': 0,
+                     'FrameGenerationDepthMode': 1, 'DLSSNR_Enabled': 1}
+        text = live.describe(live.Observation(sample, {}, requested))
+        self.assertIn('Configured FG Auto', text)
+        self.assertIn('effective FG 2', text)
+        self.assertIn('FG Auto · FG startup request matches', text)
+        self.assertNotIn('FG 5', text)
+        self.assertIsNone(self.parse(fixture(**{'0_8': 6})))
+        self.assertIsNone(self.parse(fixture(**{'1_12': 5})).producer)
+
+    def test_incomplete_settings_cannot_claim_restart_or_disabled_nr(self):
+        sample = self.parse()
+        text = live.describe(live.Observation(sample, {}, {}))
+        self.assertNotIn('restart pending', text)
+        self.assertNotIn('startup request matches', text)
+        self.assertNotIn('Saved running EXE: NR off', text)
+        self.assertIsNone(live.pending_changes(sample, {})['restart'])
+
+    def test_auto_on_incompatible_host_cannot_be_fixed_by_restart(self):
+        sample = self.parse()
+        requested = {'FrameGenerationMode': 5, 'FrameGenerationBackend': 0,
+                     'FrameGenerationDepthMode': 1, 'DLSSNR_Enabled': 1}
+        observation = live.Observation(sample, {}, requested)
+        text = live.describe(observation, auto_available=False)
+        self.assertIn("Auto unavailable", text)
+        self.assertNotIn("restart pending", text)
+        self.assertIn("restart pending", live.describe(observation, auto_available=True))
+
     def test_exact_wire_and_identity(self):
         sample = self.parse()
         self.assertEqual(len(fixture()), 768)

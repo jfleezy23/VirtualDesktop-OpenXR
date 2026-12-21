@@ -111,6 +111,7 @@ def run(result_path):
     root = None
     target = None
     temporary = None
+    test_digest = None
     mapped = False
     owned = r"Software\VDXRControlsSelfTest-" + uuid.uuid4().hex
     override = ctypes.WinDLL("advapi32", use_last_error=True).RegOverridePredefKey
@@ -192,6 +193,8 @@ def run(result_path):
         check(app.nvidia_flow_preset.get() == "Medium"
               and str(app.nvidia_flow_preset_selector.cget("state")) == "disabled",
               "NVIDIA flow preset defaults to Medium and is unavailable in Stock")
+        check(app.nr_weights.get() == "Stock B" and app.nr_weights_selector.instate(("disabled",)),
+              "NR weights default to Stock B and are unavailable in Stock")
         exercise_live_card(app, root, snapshot, check)
         temporary = tempfile.TemporaryDirectory(prefix="VDXRControlsSelfTest-")
         host = Path(temporary.name) / "virtualdesktop-openxr.dll"
@@ -201,6 +204,8 @@ def run(result_path):
             "host_sha256": hashlib.sha256(host.read_bytes()).hexdigest(),
             "source_revision": "private-self-test",
         }), encoding="utf-8")
+        test_digest = hashlib.sha256(host.read_bytes()).hexdigest()
+        runtime.HOST_FEATURES[test_digest] = frozenset({"nr_weights"})
         set_value(runtime.CUSTOM_PATH_VALUE_NAME, str(host), winreg.REG_SZ, runtime_path)
         set_value("PrivateRuntimeMarker", 19, path=runtime_path)
         nr_before_switch = snapshot()[gui.REGISTRY_PATH]
@@ -279,7 +284,9 @@ def run(result_path):
         backend_selector = control(ttk.Combobox, "textvariable", app.frame_generation_backend)
         check(str(mode_selector.cget("state")) == str(backend_selector.cget("state")) == "readonly",
               "FG selectors restrict input to supported choices")
-        for label, value in gui.FRAME_GENERATION_MODES.items():
+        check(gui.AUTO_LABEL not in mode_selector.cget("values"), "legacy host omits Auto FG")
+        for label in mode_selector.cget("values"):
+            value = gui.FRAME_GENERATION_MODES[label]
             mode_selector.set(label)
             mode_selector.event_generate("<<ComboboxSelected>>")
             root.update()
@@ -339,16 +346,23 @@ def run(result_path):
         app.load_scope(executable)
         global_values = app.profile_store.load()[0]
         flow_preset = gui.game_profiles.NVIDIA_FLOW_PRESET
+        nr_weights = gui.game_profiles.NR_WEIGHTS
         flow_selector = control(ttk.Combobox, "textvariable", app.nvidia_flow_preset)
+        weights_selector = control(ttk.Combobox, "textvariable", app.nr_weights)
         check(str(app.save_profile_button.cget("state")) == "normal" and not app.profile_dirty,
               "inherited game setup can be saved without edits")
         check(str(flow_selector.cget("state")) == "readonly"
               and tuple(flow_selector.cget("values")) == ("Fast", "Medium", "Slow"),
               "NVIDIA game profile exposes exactly three preset choices")
+        check(weights_selector.instate(("readonly",))
+              and tuple(weights_selector.cget("values")) ==
+              ("Stock B", "StrongB NBA", "StrongB FF7R", "FP8 Two-pass-in-one"),
+              "custom game profile offers all four NR weights")
         app.save_profile_button.invoke()
         saved, sources = app.profile_store.load(executable)
-        check(saved == global_values and set(sources.values()) == {"profile"},
-              "unchanged Save locks all displayed NR and FG fields")
+        check(saved == global_values and sources.pop(nr_weights) == "default"
+              and set(sources.values()) == {"profile"},
+              "unchanged Save locks other settings and leaves weights unset")
         app.profile_store.save(None, {"DLSSNR_Intensity": 63, gui.FRAME_GENERATION_VALUE_NAME: 2,
                                       gui.FRAME_GENERATION_DEPTH_MODE_NAME: 1})
         check(app.profile_store.load(executable)[0] == global_values,
@@ -357,8 +371,10 @@ def run(result_path):
         inherited, sources = app.profile_store.load(executable)
         check(inherited["DLSSNR_Intensity"] == 63 and inherited[gui.FRAME_GENERATION_VALUE_NAME] == 2
               and sources[flow_preset] == "default"
-              and all(source == "global" for name, source in sources.items() if name != flow_preset),
-              "Reset restores runtime Medium and returns other values to current globals")
+              and sources[nr_weights] == "default"
+              and all(source == "global" for name, source in sources.items()
+                      if name not in gui.game_profiles.PER_GAME_DEFAULTS),
+              "Reset restores per-game defaults and global inheritance")
         check(inherited[gui.FRAME_GENERATION_DEPTH_MODE_NAME] == 1
               and sources[gui.FRAME_GENERATION_DEPTH_MODE_NAME] == "global"
               and app.frame_generation_depth_mode.get() == "Depth assist",
@@ -377,6 +393,8 @@ def run(result_path):
         depth_selector.event_generate("<<ComboboxSelected>>")
         flow_selector.set("Slow")
         flow_selector.event_generate("<<ComboboxSelected>>")
+        weights_selector.set("FP8 Two-pass-in-one")
+        weights_selector.event_generate("<<ComboboxSelected>>")
         root.update()
         check(app.profile_store.load(executable)[0][gui.FRAME_GENERATION_DEPTH_MODE_NAME] == 0
               and app.frame_generation_depth_mode.get() == "Depth reconstruction (experimental)"
@@ -387,6 +405,9 @@ def run(result_path):
         check(app.profile_store.load(executable)[0][flow_preset] == 0
               and app.nvidia_flow_preset.get() == "Slow",
               "NVIDIA flow preset remains a game draft until Save")
+        check(app.profile_store.load(executable)[0][nr_weights] == 0
+              and app.nr_weights.get() == "FP8 Two-pass-in-one",
+              "NR weights remain a game draft until Save")
         check(app.save_profile(), "explicit game profile Save")
         saved, sources = app.profile_store.load(executable)
         check(saved[gui.ENABLE_VALUE_NAME] == 1 and saved["DLSSNR_Intensity"] == 81
@@ -400,12 +421,16 @@ def run(result_path):
               "depth-mode: saved game DWORD 2")
         check(saved[flow_preset] == 2 and sources[flow_preset] == "profile",
               "NVIDIA flow preset: saved game DWORD 2")
+        check(read(nr_weights, path=app.profile_store.path(executable)) == (3, winreg.REG_DWORD),
+              "NR weights: FP8 saved as game DWORD 3")
         app.load_scope(None)
+        check(weights_selector.instate(("disabled",)), "NR weights are unavailable in Globals")
         app.load_scope(executable)
         check(app.frame_generation_depth_mode.get() == "Depth reconstruction (experimental)"
               and app.profile_store.load(executable)[0][gui.FRAME_GENERATION_DEPTH_MODE_NAME] == 2,
               "depth-mode: saved game request survives reload")
         check(app.nvidia_flow_preset.get() == "Slow", "NVIDIA flow preset survives reload")
+        check(app.nr_weights.get() == "FP8 Two-pass-in-one", "NR weights survive reload")
         app.reset_defaults()
         check(app.profile_store.list_profiles() == [] and snapshot() == globals_before_profile,
               "Reset game profile removes overrides and retains globals")
@@ -416,12 +441,61 @@ def run(result_path):
               "depth-mode: game reset inherits global DWORD 0")
         check(inherited[flow_preset] == 0 and app.nvidia_flow_preset.get() == "Medium",
               "NVIDIA flow preset resets to Medium")
+        check(inherited[nr_weights] == 0 and app.nr_weights.get() == "Stock B",
+              "NR weights reset to Stock B")
         check(snapshot() == globals_before_profile, "depth-mode: game operations preserve globals")
         app.load_scope(None)
         app.on_close()
         check(app.live_poll_id is None and app.live_worker.stop_event.is_set(),
               "live-status: window close stops background discovery")
         root = None
+        runtime.HOST_FEATURES[test_digest] = frozenset({"auto_fg"})
+        root = tk.Tk()
+        root.withdraw()
+        app = gui.VDXRRegistryApp(root)
+        app.load_scope(executable)
+        check(gui.AUTO_LABEL in app.fg_selector.cget("values") and app.nr_weights_selector.instate(("disabled",)),
+              "Auto host offers Auto and preserves unavailable weight requests")
+        app.fg_selector.set(gui.AUTO_LABEL)
+        app.fg_selector.event_generate("<<ComboboxSelected>>")
+        check(app.save_profile() and app.profile_store.load(executable)[0][gui.FRAME_GENERATION_VALUE_NAME] == 5
+              and app.frame_generation.get() == gui.AUTO_LABEL, "Auto FG request saved and reloaded")
+        app.reset_defaults()
+        app.on_close()
+        root = None
+        check(snapshot() == globals_before_profile, "Auto FG profile isolated from globals")
+        runtime.HOST_FEATURES[test_digest] = frozenset({"nr_weights"})
+        module = host.with_name("vdxr-frame-generation-auto.dll")
+        module.write_bytes(b"self-test variable cadence fixture")
+        runtime.AUTO_MODULES[test_digest] = hashlib.sha256(module.read_bytes()).hexdigest()
+        root = tk.Tk()
+        root.withdraw()
+        app = gui.VDXRRegistryApp(root)
+        app.load_scope(executable)
+        check(gui.AUTO_LABEL in app.fg_selector.cget("values") and app.nr_weights_selector.instate(("readonly",)),
+              "combined host offers Auto and per-game weights")
+        app.fg_selector.set(gui.AUTO_LABEL)
+        app.fg_selector.event_generate("<<ComboboxSelected>>")
+        app.nr_weights_selector.set("FP8 Two-pass-in-one")
+        app.nr_weights_selector.event_generate("<<ComboboxSelected>>")
+        module.write_bytes(b"wrong module")
+        check(not app.save_profile() and not app.profile_store.list_profiles(),
+              "changed module cannot commit a pending Auto profile")
+        module.write_bytes(b"self-test variable cadence fixture")
+        check(app.save_profile() and app.frame_generation.get() == gui.AUTO_LABEL
+              and app.nr_weights.get() == "FP8 Two-pass-in-one",
+              "reload combined Auto and FP8 profile")
+        saved, _ = app.profile_store.load(executable)
+        check(saved[gui.FRAME_GENERATION_VALUE_NAME] == 5 and saved[nr_weights] == 3,
+              "combined profile records the runtime values")
+        app.reset_defaults()
+        app.on_close()
+        root = None
+        module.unlink()
+        check(runtime.host_features() == {"nr_weights"} and snapshot() == globals_before_profile,
+              "missing Auto module preserves weight choices and globals")
+        runtime.AUTO_MODULES.pop(test_digest)
+        runtime.HOST_FEATURES.pop(test_digest)
         for coverage, processing in ((95, 80), (90, 85), (90, 80), (100, 80)):
             set_value("FoveationSize", coverage)
             set_value(gui.PROCESSING_RESOLUTION_VALUE_NAME, processing)
@@ -488,6 +562,9 @@ def run(result_path):
     except Exception as error:
         result["error"] = f"{type(error).__name__}: {error}"
     finally:
+        if test_digest is not None:
+            runtime.AUTO_MODULES.pop(test_digest, None)
+            runtime.HOST_FEATURES.pop(test_digest, None)
         if root is not None:
             root.destroy()
         if mapped:
