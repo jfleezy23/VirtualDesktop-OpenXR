@@ -210,9 +210,10 @@ namespace vdxr::auto_fg {
                     resetStreak(); // No app-side attribution for this interval.
                 return decision(Action::Hold, sufficient ? "measured mode meets target" : "unattributed shortfall");
             }
-            if (seconds_ >= 6 && summary_.capacity)
-                inadequateAt_[stable_] = w.endSeconds;
-            if (stable_ == cap_)
+            // Only sustained 2x pressure can supply the lower-mode evidence for a later 4x probe.
+            if (stable_ == 2 && seconds_ >= 6 && summary_.capacity)
+                inadequateAt_[2] = w.endSeconds;
+            if (stable_ >= cap_ || stable_ >= 4)
                 return decision(Action::Hold, "shortfall at allowed maximum");
             const bool emergency = stable_ == 3;
             const bool lowerLimited = summary_.exceedsTwoSlots || w.endSeconds - inadequateAt_[2] <= 90;

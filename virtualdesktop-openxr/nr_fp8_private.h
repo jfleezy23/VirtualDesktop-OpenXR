@@ -1,6 +1,7 @@
 #pragma once
 
 #include <bcrypt.h>
+#include <vector>
 
 namespace ngx {
     using Fp8Init = BOOL(WINAPI*)(LPCWSTR);
@@ -41,7 +42,7 @@ namespace ngx {
         CHECK_MSG(BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0) >= 0,
                   "Cannot initialize NR provider hash");
         auto destroyHash = wil::scope_exit([&] { BCryptDestroyHash(hash); });
-        std::array<UCHAR, 65536> bytes{};
+        std::vector<UCHAR> bytes(65536);
         DWORD length{};
         do {
             CHECK_MSG(ReadFile(file.get(), bytes.data(), static_cast<DWORD>(bytes.size()), &length, nullptr) &&
