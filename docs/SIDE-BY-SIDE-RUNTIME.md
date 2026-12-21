@@ -19,13 +19,15 @@ The installation uses:
 C:\Program Files\VDXR-NR-FG\OpenXR\
     virtualdesktop-openxr.dll
     vdxr-frame-generation.dll
+    vdxr-frame-generation-standard.dll
+    vdxr-frame-generation-auto.dll
     CUSTOM-RUNTIME.json
     nvngx_dlssnr.dll            (separately supplied, licensed NR component)
 ```
 
-Use this release's matching host, FG module and metadata. Older combinations may run without the earlier-handoff
-improvement or lack support for the requested FG mode. NR requires the compatible licensed component beside them;
-it is not distributed by this project. Keep the folder
+Keep the host, three FG modules and metadata together. The Auto module can switch multipliers
+in one session. Fixed NVIDIA Standard uses the Standard module. Other fixed configurations
+use the base module. Supply the licensed NR component separately if desired. Keep the folder
 protected by normal Program Files permissions. Do not redirect to a build directory
 that unprivileged programs can modify.
 
@@ -39,30 +41,42 @@ and their matching `CUSTOM-RUNTIME.json`.
    If you previously replaced its DLL with a community build, restore the original
    vendor backup or reinstall/update Streamer first. Otherwise the Stock choice
    would still run that replacement. Do not copy the new DLLs over Streamer's files.
-2. Extract the runtime ZIP. Its two DLLs and `CUSTOM-RUNTIME.json` are at the ZIP
+2. Extract the runtime ZIP. Its four DLLs and `CUSTOM-RUNTIME.json` are at the ZIP
    root. Using File Explorer, create `%ProgramFiles%\VDXR-NR-FG\OpenXR` and copy
-   those **three files** into it, accepting administrator access. Keep the normal
+   those **five files** into it, accepting administrator access. Keep the normal
    Program Files permissions. For an existing managed installation, use the upgrade
    procedure below instead of overwriting it while a game is running.
 3. If using NR, copy your separately supplied, compatible licensed
    `nvngx_dlssnr.dll` beside them. No NR DLL is included or downloaded. FG with NR
    off does not require it.
 4. Open **64-bit PowerShell as Administrator** and run the following block. It
-   verifies both copied DLLs against the supplied metadata, then records its
+   verifies all four DLLs against the supplied metadata, then records the host
    location for Controls. It does not activate the redirect or change NR/FG
    settings. Stop on any error.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
+if (![Environment]::Is64BitProcess) { throw 'Open 64-bit PowerShell as Administrator.' }
+if (!(Get-Command Get-FileHash -ErrorAction SilentlyContinue)) {
+    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1')
+}
 $hostPath = Join-Path $env:ProgramFiles 'VDXR-NR-FG\OpenXR\virtualdesktop-openxr.dll'
 $manifestPath = Join-Path (Split-Path $hostPath) 'CUSTOM-RUNTIME.json'
 $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
 $hostHash = (Get-FileHash -LiteralPath $hostPath -Algorithm SHA256).Hash.ToLowerInvariant()
-$fgPath = Join-Path (Split-Path $hostPath) 'vdxr-frame-generation.dll'
-$fgHash = (Get-FileHash -LiteralPath $fgPath -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($manifest.schema -ne 1 -or $manifest.self_redirect_guard -ne $true -or
-    $manifest.host_sha256 -cne $hostHash -or $manifest.fg_sha256 -cne $fgHash) {
-    throw 'The host, FG module and guarded-runtime metadata do not match. Recheck the download.'
+    $manifest.host_sha256 -cne $hostHash) {
+    throw 'The runtime host and metadata do not match. Recheck the download.'
+}
+$modules = @{
+    'vdxr-frame-generation.dll'          = $manifest.fg_sha256
+    'vdxr-frame-generation-standard.dll' = $manifest.standard_fg_sha256
+    'vdxr-frame-generation-auto.dll'     = $manifest.auto_fg_sha256
+}
+foreach ($name in $modules.Keys) {
+    $modulePath = Join-Path (Split-Path $hostPath) $name
+    $actual = (Get-FileHash -LiteralPath $modulePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -cne $modules[$name]) { throw "Wrong or missing $name. Recheck the download." }
 }
 $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
     [Microsoft.Win32.RegistryHive]::LocalMachine,
@@ -113,26 +127,25 @@ arrangements. A restart starts from your normal desktop session; Virtual Desktop
 the resulting process through its service. A different account or an unverified process is rejected.
 
 The packaged metadata has schema `1`, `self_redirect_guard: true`, the exact host
-`host_sha256`, `fg_sha256`, and `source_revision`. It binds the guarded DLL to the supplied
+`host_sha256`, `fg_sha256`, `standard_fg_sha256`, `auto_fg_sha256` and `source_revision`. It binds the guarded DLL to the supplied
 metadata; it is not a digital signature. Do not manufacture this marker for an
 older DLL or copy it from a different build. The Controls app checks the hash
 without loading runtime code. `source_revision` identifies the publication snapshot,
 not necessarily the source compiled into the supplied DLL. The corresponding-source
-ZIP's `SOURCE-MANIFEST.json` records the retained host inputs and their path
-relocations; `BUILD-SOURCE.md` explains the build recipe and its limits. Controls
+ZIP includes `SOURCE-MANIFEST.json` and `HOST-BUILD.json` for the retained inputs.
+Read `BUILD-SOURCE.md` for the build recipe and its limits. Controls
 retains its own original build provenance.
 
 ### Upgrade an existing managed installation
 
-Close all VR games and select **Stock VDXR** in Controls. Back up the existing
-external host, FG DLL and `CUSTOM-RUNTIME.json`. Replace only those three files
-with the matching new runtime package. Preserve the separately licensed NR DLL
+Close all VR games, select **Stock VDXR** in Controls, then close Controls. Back up the existing
+external host, all existing FG DLLs and `CUSTOM-RUNTIME.json`. Copy all four DLLs and the manifest
+from the matching new runtime package into the custom OpenXR folder. Preserve the separately licensed NR DLL
 and the folder's permissions. Existing executable-bound NR/FG profiles are preserved.
-The new spatial NR option keeps processing at native
-100% until explicitly changed when no prior processing preference exists. Extract the new Controls app into a fresh folder
-and update your shortcut to its EXE. The saved `custom_runtime_path` remains valid
-when the installation path stays the same; rerunning the registration block is
-safe for that same path. Select Custom, restart Streamer, then reconnect the headset if needed and launch a game.
+If no processing preference exists, NR uses native 100% processing. Extract the new Controls app
+into a fresh folder and update your shortcut to its EXE. The saved `custom_runtime_path` remains valid
+when the installation path stays the same. Rerun the registration block above to check all four DLLs.
+Select Custom, restart Streamer, then reconnect the headset and launch a game.
 
 ## Selection
 

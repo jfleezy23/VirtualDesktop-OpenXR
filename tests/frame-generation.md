@@ -1,15 +1,38 @@
 # Optional stereo frame generation
 
-This x64 experimental integration uses the retained OFXR D3D12 synthesis core
-as an optional adjacent DLL, vdxr-frame-generation.dll. It runs after final stereo processing, including NR when enabled, sharpening and upscaling. Each real input receives NR once per eye; synthesized
-outputs are not fed through NR again. When NR is enabled, coverage must be at least 90%
-for FG eligibility. Coverage and processing resolution remain independent.
+The Windows x64 package includes three OFXR modules for a single host. Frame generation operates on
+processed real stereo pairs. Generated images never go back through NR. With compositor NR enabled,
+FG requires at least 90% coverage. NR processing resolution can be adjusted separately.
+
+## Auto FG
+
+Use the release's matching host, three DLLs and manifest. The corresponding-source ZIP contains
+the exact input trees and build recipes for all three variants. The ordinary module helper below
+builds a single development module. Renaming that file cannot enable variable cadence.
+
+| Session request | Selected module |
+| --- | --- |
+| Auto (experimental), setting 5 | `vdxr-frame-generation-auto.dll` |
+| Fixed NVIDIA Standard | `vdxr-frame-generation-standard.dll` |
+| Other fixed FG requests | `vdxr-frame-generation.dll` |
+
+Auto requires asynchronous submission. The host reserves the active number of slots for a real
+frame group. Its module can accept different group sizes within the same session. A multiplier
+change affects a subsequent group. With NR enabled, the lower target is 2×. When NR is off,
+Auto can also test native delivery. CPU coverage below 85% is insufficient to veto a lower trial
+based on CPU time. A 4× trial must also satisfy the real-frame age limits.
+
+Run the policy and archive tests from the repository root with
+`python -m unittest discover -s scripts/tests -p "test_auto_fg*.py" -v`. Build each of
+`tests/auto_fg_policy_regression.cpp`, `tests/auto_fg_measurements_regression.cpp` and
+`tests/auto_fg_deadline_attribution_regression.cpp` separately in an x64 developer prompt
+with MSVC `/std:c++20 /EHsc /O2 /MT /W4 /WX /fp:precise /DNOMINMAX`, then run each executable.
 
 ## Controls and activation
 
-The VDXR NR/FG Controls app offers **Off**, **OFXR 2X**, **OFXR 3X** and **OFXR 4X**.
+The VDXR NR/FG Controls app offers **Off**, **OFXR 2X**, **OFXR 3X**, **OFXR 4X** and **Auto (experimental)**.
 Globals save automatically to the 64-bit runtime registry view. Game-scope edits
-remain drafts until **Save game profile**, which saves all twelve displayed NR/FG values.
+remain drafts until **Save game profile**, which saves the setup for that executable. A weights-only edit preserves other inherited settings.
 Profiles are selected automatically by the actual game executable's normalized full path;
 Controls uses local store metadata to label saved profiles and can be closed during play. **Reset game profile**
 removes the overrides and restores global inheritance. Use the game process EXE rather
@@ -202,16 +225,11 @@ The retained LGPL3, companion full GPL3, NVIDIA header notices and AMD notice
 accompany the optional module. The full GPL3 text is copied from GNU GCC's
 COPYING3. Do not redistribute the installed proprietary NR vendor DLL.
 
-A local deployment package includes ordinary runtime/module, the GUI adapted
-to VD's bundled registry prefix, source/derivative receipts and license copies.
-Replacing the three files is a sequence of individually atomic Windows
-replacements while games are stopped. Verified independent originals are
-retained before the first replacement, and failures roll back in reverse order.
-Unexpected external contents are preserved for manual recovery. Registry,
-runtime/layer registration, vendor DLL, stock32 DLL and shortcut are captured
-and compared, never reset by installation. Restore those backed-up files with
-games closed to revert; remove a newly added optional DLL if absent originally.
-Public commits or distribution require separate authorization.
+Before upgrading, close games and back up the complete runtime folder and Controls version.
+Install the matching host, three FG modules and manifest together. Keep any separately licensed
+NR component in place. To revert, restore the complete earlier set and use its matching app.
+If returning to a release without Auto, select a supported fixed mode or Off first and save
+it for any profiles that used Auto. See the [side-by-side guide](../docs/SIDE-BY-SIDE-RUNTIME.md).
 
 ## Early-output readiness qualification
 

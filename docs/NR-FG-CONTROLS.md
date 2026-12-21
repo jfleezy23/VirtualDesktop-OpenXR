@@ -1,308 +1,263 @@
 # VDXR NR/FG Controls
 
-A standalone Windows x64 settings app for this repository's custom VDXR runtime.
-Adjust neural rendering (NR) during play, or select PC-side OFXR frame generation (FG)
-for the next game session. Frame generation also works with NR off. The Runtime
-selector chooses stock or custom VDXR for the next VR launch.
+**Controls 2026.12.20.2** is the Windows x64 settings app for
+[VDXR NR/FG 2026.12.20.1](https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/tag/nr-fg-2026.12.20.1).
+Use it to choose the runtime, save a game's neural rendering (NR) and PC frame generation (FG)
+settings, and see what a running game is doing. Frame generation works with NR off.
 
-![The actual Controls app showing processing resolution, coverage and OFXR settings](images/controls-overview.png)
-
-*Example settings. The profile screenshots use fictional titles and original placeholder artwork.*
-
-**Controls 2026.11.20.1** ships with runtime **2026.11.24.1**. Use the matching packages listed in the
-[Quickstart](NR-FG-QUICKSTART.md). See the [release notes](releases/2026.11.24.1.md) for upgrade details.
+[Set up a game](#automatic-game-profiles) · [Choose a mode](#frame-generation-modes) ·
+[Read live status](#live-runtime-status) · [Tune NR](#nr-coverage-and-processing) ·
+[Return to stock](#switch-between-stock-and-custom-vdxr)
 
 ## Get started
 
-1. Install the matching guarded NR/FG runtime using the
-   [side-by-side setup](SIDE-BY-SIDE-RUNTIME.md). That guide includes the protected
-   folder, supplied metadata and managed-path registration steps. Keep Streamer's
-   official runtime in place. This app does not install runtime DLLs.
-2. Extract the **entire** controls ZIP to a local folder. Open
-   **VDXR-NR-FG-Controls.exe** and keep its `_internal` folder beside it.
-   No Python installation is needed.
-3. Accept the Windows administrator prompt. Settings are saved in Virtual Desktop's
-   machine-wide, 64-bit OpenXR registry key. This is an unsigned community build.
-4. In Streamer, select **VDXR** as the OpenXR runtime. Turn **SSW Off** in Virtual
-   Desktop when using OFXR, and disable any separate external FG layer.
-   For a [side-by-side installation](SIDE-BY-SIDE-RUNTIME.md), choose **Custom VDXR**
-   in this app's Runtime card. **Stock VDXR** returns to Streamer's official runtime.
-   For runtime-only selection, Streamer and Controls can stay open. Optional prepared launch libraries
-   can require a Streamer restart and headset reconnection; the normal install does not prepare them.
-   Restart an already running game to use the newly selected runtime.
-5. Choose **Off**, **OFXR 2×**, **OFXR 3×** or **OFXR 4×**, then an optical-flow backend.
-   Start with **NVIDIA (default)**. Fully close and relaunch the game after changing
-   either FG selector.
-6. For a first FG comparison, leave NR off and choose **OFXR 2× / NVIDIA**. To add NR with its separately
-   supplied licensed component, enable **Enable NR**, set **NR coverage (%) to 100**,
-   and set **NR processing resolution (%) to 80**. The toggle, processing,
-   coverage and appearance controls save automatically and can be adjusted during play. Compare
-   processing 100% and 80% in the same scene.
+1. Use the [Quickstart](NR-FG-QUICKSTART.md) and the [side-by-side setup](SIDE-BY-SIDE-RUNTIME.md)
+   to install and register the custom runtime. Keep Streamer's official runtime in place.
+   Controls does not install runtime DLLs.
+2. Extract the **whole Controls ZIP** to its own folder. Keep `_internal` beside
+   `VDXR-NR-FG-Controls.exe`. Run the EXE and accept the Windows administrator prompt.
+   This unsigned community app saves settings for the machine. No separate Python installation is needed.
+3. Choose **VDXR** in Streamer and **Custom VDXR** in Controls. When using OFXR, turn **SSW Off**
+   in Virtual Desktop and disable other FG layers.
+4. For a first comparison, select the game's EXE. Leave **Enable NR** off and choose **OFXR 2×**,
+   **NVIDIA (default)** and **Standard**. Click **Save game profile**, then launch the game as usual.
+   If it is already running, close it fully and relaunch.
 
-Opening the app preserves all valid saved coverage/processing pairs, including **95/80**, **90/85**
-and **100/80**, without changing settings. Both sliders remain independent. Fresh settings show
-NR off, FG off, NVIDIA selected, processing **100%** and coverage **100%**. Missing, malformed or
-unreadable settings show a warning and a displayed fallback without overwriting the saved values.
-If coverage has never been saved, the status message asks you to toggle NR off/on to persist the
-displayed defaults. Enabling NR saves and verifies the displayed coverage before turning NR on,
-so the saved request matches the displayed 100%.
+Opening Controls preserves existing settings. On a fresh installation, NR and FG start off.
+NVIDIA is selected, the default reconstruction request is **Depth assist**, and NR coverage
+and processing resolution both start at 100%. **Auto (experimental)** is opt-in.
 
-NR requires compatible NVIDIA hardware and a separately supplied, compatible licensed
-NR component. **No DLSSNR DLLs or models are included or downloaded.** The controls
-package also contains no VR runtime DLLs or games. FG with NR off does not require the
-NR component.
+![Example NR and OFXR settings](images/controls-overview.png)
 
-## Live runtime status
-
-With the matching updated custom runtime, the **Live runtime** card shows what a running
-session is doing alongside the saved settings for its full executable path. Keep Controls
-open, launch a game normally, and allow two samples for rates to appear. If several sessions
-are running, use the card's session selector to choose the game. Selecting an editor profile
-does not change which running session you are observing.
-
-- **NR recent activity** counts successful stereo NR processing. An enabled setting by itself
-  does not establish that the model processed a frame.
-- **App accepted** is the rate of accepted application frames. **PC submissions** counts
-  successful handoffs to Virtual Desktop. **Distinct images** excludes repeated known frame
-  identities; none of these rates measures headset scanout or proves every image was displayed.
-- **Early prepared / used** separates speculative optical-flow preparation from preparations
-  consumed by frame generation. It is not an extra quality mode. Early preparation currently
-  targets D3D11 with NR and NVIDIA FG; other supported routes retain ordinary preparation.
-- **Latest FG route** reports the last accepted application frame's preparation state: ordinary,
-  off, priming, unavailable, ineligible, busy or repriming. It can explain a bypass or recovery;
-  it does not establish that every generated image was delivered or displayed.
-- **Guides provided to FG** reports bound depth-guide inputs. It does not prove finite foreground
-  depth, a visible depth benefit, or a successful depth submission from the game itself.
-- **FG restart pending** means the running game's saved FG request differs from its startup
-  selection. Restart that game to apply it. NR settings can update during play.
-
-Missing, unsupported or inconsistent samples show unavailable rather than zero FPS. Stock VDXR
-does not publish this custom status. The card cannot diagnose loading from a pause in counters;
-it reports only the observed activity. Coverage and processing percentages are effective settings,
-not a measurement of model working dimensions when a native-processing fallback was required.
-Closing Controls leaves gameplay settings intact. Reading this status does not enable detailed
-frame tracing or write frame logs.
+*Screenshots show an earlier layout. The current app also offers Auto, model weights and image quality
+controls. Profile examples use fictional titles and artwork.*
 
 ## Automatic game profiles
 
-**Globals** retains the existing immediate-save controls and your saved appearance values.
-Open **Settings scope** to find a saved game by title and cover. Controls matches the
-executable to local Steam or Meta metadata and prefers widescreen cover art when available.
-Use **Add game EXE…** to select the actual game executable. If Controls cannot match it
-to a known game, it shows a name based on the filename. Edit its effective NR/FG
-values and click **Save game profile**. Adding or selecting an executable writes nothing.
-Game edits remain drafts until saved; switching or closing offers Save, Discard or Cancel.
-**New games inherit globals; Save locks current setup; Reset returns to globals.** Save is
-available even without edits so you can lock a working global setup for one game.
-**Reset game profile** removes that game's overrides and restores inheritance immediately.
-Global **Reset NR settings** continues to reset only NR and preserves the FG selections.
+Use **Settings scope** to choose **Globals**, a saved game or **Add game EXE…**.
+Pick the EXE that renders the game. A launcher can start a different executable.
+If the game is running, check its full path in **Live runtime**.
 
-![Game picker with example titles and original placeholder artwork](images/controls-game-picker.png)
+| Scope or action | What gets saved |
+| --- | --- |
+| **Globals** | NR and FG changes save automatically. Image quality has separate Apply buttons. |
+| **Add game EXE…** | Opens a draft using the game's current settings. Selecting an EXE writes nothing. |
+| **Save game profile** | Saves the displayed NR and FG setup for this executable, including inherited values. Changing only the model weights saves just that choice. |
+| **Reset game profile** | Removes the game's overrides immediately. The game inherits Globals again, with **Medium** flow and **Stock B** weights. |
+| **Reset NR settings** in Globals | Disables NR and restores its appearance defaults, 100% coverage and 100% processing. Runtime, FG and game profiles stay intact. |
 
-![An example 4× game profile with the NVIDIA Slow preset selected](images/controls-game-profile.png)
+A normal profile save captures the NR switch, five appearance controls, coverage, processing,
+FG mode, backend, reconstruction request and NVIDIA flow preset. You can save a new profile without
+edits to keep the current setup for that game. Later global edits affect settings the profile
+still inherits. Model weights are stored separately when you change them. Unsaved edits remain
+drafts. Switching scope or closing the app offers Save, Discard or Cancel.
 
-The scope shows the number of overrides and inherited values. When multiple profiles
-share a title, the picker and scope identify their store or number the copies.
-All appearance controls, NR enable, coverage, processing resolution, FG mode, optical-flow
-backend, requested reconstruction mode and NVIDIA flow preset support overrides.
-**Save game profile** locks these twelve values for the selected executable. Each missing
-value uses the current global value, then the runtime default. The NVIDIA flow preset is
-set per game and defaults to **Medium**. Reset removes the overrides and restores those
-defaults. Missing coverage defaults to **100%** in
-both Controls and the runtime. A saved global coverage value, including 90%, always takes
-precedence over that fallback; this default change does not overwrite any saved value.
+![Game picker with example titles and covers](images/controls-game-picker.png)
 
-Profiles apply automatically when that executable uses the custom runtime, including normal
-Virtual Desktop launches and shortcuts. Controls does not need to stay open or select the
-profile before launch. Choose the actual game process EXE rather than a launcher or shortcut;
-The picker lists saved profiles and uses local store metadata for titles and covers. Two EXEs
-with the same basename in different folders have separate profiles. Case, slash and dot-path
-variations share a profile. Moving the executable to another folder needs a new profile;
-updating its contents at the same path preserves its profile.
+The picker uses local store metadata for titles and artwork when available. The runtime matches
+the full executable path. Two copies in different folders can have different profiles. Moving
+a game requires selecting the new EXE. An update at the same path keeps the existing profile.
 
-Saving NR overrides refreshes a running game's NR settings through the existing registry
-watcher. Restart the game after changing frame generation settings.
+Profiles apply when that EXE uses Custom VDXR. You can close Controls after saving and use
+your regular launch command or shortcut. You do not need to select the profile before each launch.
 
-Malformed types or out-of-range values are rejected explicitly. The runtime disables the
-affected NR or FG group rather than silently inheriting an enabled global value. Controls
-shows a rejected profile and blocks Save; Reset removes malformed value overrides and can
-recover an interrupted creation whose identity metadata is missing. An invalid NVIDIA
-flow preset falls back to Medium. Controls shows a warning and saves a valid replacement
-when you click **Save game profile**. Present but mismatched
-or incorrectly typed identity metadata blocks replacement and Reset. Corrupt list entries
-are reported and skipped without hiding other valid game profiles.
-Profiles live below the existing 64-bit OpenXR registry key at `Profiles/<path identity>`;
-their `ExecutablePath` metadata guards against hash collisions. An older runtime that does
-not support profiles continues to use globals, so install the matching host before relying
-on per-game settings. OFXR 4× requires a matching 4×-capable host and FG module.
+## Frame generation modes
 
-## Controls and when they apply
+Choose **Frame generation → Mode** in Globals or a game profile. Save if editing a game, then
+restart the game. Leave NR off to use the ordinary stereo images. With compositor NR on, keep
+**NR coverage (%) at 90 or higher** for FG eligibility.
 
-| Control | What it changes | When it applies |
-| --- | --- | --- |
-| Runtime | Stock VDXR or the installed custom runtime | At the next VR launch |
-| Enable NR | Neural processing on or off | During play |
-| NR style (0–2) | The NR component's numbered style selection | During play |
-| NR strength | Overall NR strength, 0–100 | During play |
-| Local tone | NR local-tone strength, 0–100 | During play |
-| Structure detail | NR structure-detail strength, 0–100 | During play |
-| Skin detail | NR skin-detail strength, 0–100 | During play |
-| NR processing resolution (%) | NR working dimensions relative to the selected coverage rectangle, **50–100%**; start at **80%**, native default **100%** | During play, saved after a short pause while dragging |
-| NR coverage (%) | Centered per-eye rectangle for NR, independent of processing resolution; slider **0–100%**, runtime minimum **10%** | During play, saved after a short pause while dragging |
-| Mode | Off, OFXR 2×, OFXR 3× or OFXR 4× | After restarting the game |
-| Optical-flow backend | NVIDIA or experimental FidelityFX at full resolution | After restarting the game |
-| Requested reconstruction mode | Standard, Depth assist or experimental Depth reconstruction | After restarting the game |
-| NVIDIA flow preset | Fast, Medium (default), or Slow for the selected NVIDIA game profile | After restarting the game |
+| Mode | What to expect |
+| --- | --- |
+| **Off** | Uses real frames. NR can remain on. |
+| **OFXR 2×** | Requests one generated image between real frames. A useful first comparison. |
+| **OFXR 3×** | Requests two generated images. Try it if 2× falls short and motion still looks good. |
+| **OFXR 4×** | Requests three generated images. Check controller response and rapid head turns carefully. |
+| **Auto (experimental)** | Tries different multipliers during play as the workload changes. |
 
-Globals saves immediately. Game scope uses **Save game profile**. The status line confirms
-a saved change or reports an error.
-The NR sliders are disabled while NR is off; FG remains selectable. Closing the app
-flushes pending processing/coverage changes and leaves the saved settings in place.
+The multiplier describes how many image positions are available per real frame. The game still
+renders the real frames. Late or unsupported submissions can use real or repeated images, and
+some generated images can miss their deadlines.
 
-**Hubris with native DLSS Super Resolution.** Use the same **Enable NR** switch in Globals or
-the game's profile. On the supported D3D12 game build, VDXR applies NR to each eye before DLSS
-upscales it. DLSS sets the input dimensions for this route. NR covers that input, and the
-style, strength, tone, structure and skin controls still apply. The runtime leaves the game's
-DLSS mode alone. If you disable native DLSS in Hubris, relaunch the game to use compositor NR.
-The processing-resolution and coverage sliders apply to the ordinary compositor
-route used by games such as Robo Recall. Either route works with FG off or with a saved FG mode.
+### When to use Auto
 
-**Combined coverage and processing requires the updated custom runtime.** Older custom runtimes
-may not support a partial crop with reduced processing. Install the matching runtime before using
-mixed settings. The sliders save independently after a short pause; changing either one preserves
-the other. A failed save rereads the actual stored pair, reports any readback error, and cancels
-pending spatial saves so an old callback cannot overwrite the reconciled values. Displayed
-fallbacks and saved requests do not prove which path a running game is using.
+Try **Auto (experimental)** in one game if its rendering cost varies between quiet and demanding
+scenes. Start with **NVIDIA (default)** and **Standard**. Save the profile and relaunch, then
+compare the same scenes with a fixed mode. Check how motion looks and how quickly controls respond.
 
-Both percentages describe **linear dimensions**, not pixel area. Coverage 95% selects a centered
-rectangle 95% as wide and 95% as tall as each native eye. Processing 80% scales the NR working
-width and height of that rectangle by 80%, subject to runtime alignment. At 95/80, theoretical
-working pixels are approximately `(0.95 × 0.80)² = 57.8%` of a full native eye; 90/85 gives
-about 58.5%, and 90/80 gives about 51.8%. These are work estimates, not measured timings or an
-FPS guarantee. Model cost, scaling, synchronization and the rest of the rendering pipeline also matter.
+Auto normally starts at 3× after the first real frame. It observes active, visible stereo gameplay
+over several seconds and can try a different mode before settling. It checks how often fresh images
+arrive, whether frames meet their deadlines and how long real frames take to reach Virtual Desktop.
+It can try 2× or 4×. With NR off it can also try native rendering without generated frames.
+With NR active, its lowest requested multiplier is 2×. A running Auto session can still deliver
+individual real frames without interpolation. Limited GPU memory can reduce the available range.
 
-With reduced processing, partial coverage includes an **automatic smooth transition inside the
-selected rectangle**. Its width
-is about 1% of the shorter native eye dimension at 95% coverage and 2% at 90%; lower coverage caps
-that width at 2%, with a cap for very small crops. NR strength fades to zero at the crop boundary,
-so the fully enhanced center is smaller than the selected coverage. There is no transition slider.
-At 100% coverage there is no crop-edge transition.
+Auto can revert a trial if the extra images add too much delay. A trial can briefly disturb
+otherwise steady motion. A higher rate can also make controller actions feel later. If a game
+already runs consistently, a fixed mode avoids those transitions. Heavy load can still cause
+repeats, and neither Auto nor a fixed mode guarantees the headset's refresh rate.
+Switching back to a fixed mode or **Off** takes effect after saving and restarting the game.
 
-The runtime returns complete native-resolution stereo output, preserving the original image and
-alpha outside coverage. Reduced processing reconstructs NR within that rectangle; it does not lower
-game pixel density, final output dimensions or replace the appearance settings. Processing 100%
-retains the existing native NR path and its partial-coverage behavior; it bypasses the new spatial
-processing and automatic transition. Coverage 100% with processing 100% retains the original full-eye
-native path. Zero NR strength preserves the original RGB. Compare faces,
-hair, dark areas and movement before settling on a pair.
+### Which DLL handles each mode
 
-With the November 8 runtime, reduced processing transfers NR's lightness and color edits through a
-perceptual color space, with bounded transfer where guide and native colors differ. It runs in the
-existing reconstruction step without another model evaluation, copy or rendering pass. Enable NR and
-use your existing processing setting below 100%, such as 80% or 85%, to use it. Keep your preferred
-coverage, FG and appearance choices; no reset or new profile is needed. Native 100% processing and
-the existing edge weights are unchanged. This is an appearance update, with no claimed FPS gain.
+Keep `virtualdesktop-openxr.dll`, `CUSTOM-RUNTIME.json` and **all three FG DLLs** from the
+same release in `%ProgramFiles%\VDXR-NR-FG\OpenXR`. The host selects the module at runtime.
 
-**NR + FG requires coverage of at least 90%** for eligibility. Select OFXR 2×, 3× or 4× while
-comparing 95/80, 90/80 or 90/85. FG consumes complete native stereo output; the saved selection does
-not guarantee that every submission is eligible or that generated frames meet the deadline.
+| Request | FG module |
+| --- | --- |
+| Auto, regardless of the selected backend or reconstruction request | `vdxr-frame-generation-auto.dll` |
+| Fixed 2×, 3× or 4× with NVIDIA and **Standard** | `vdxr-frame-generation-standard.dll` |
+| Other fixed configurations, including depth requests and FidelityFX | `vdxr-frame-generation.dll` |
 
-**Reset NR settings** disables NR and saves its defaults, including 100% processing resolution and 100% coverage.
-It replaces the saved NR appearance choices but preserves the FG mode and backend.
-Installing or upgrading the controls app does not reset your hair/face settings.
+A fixed NVIDIA depth request stays on the base module even when a frame falls back to color only.
+If the Standard DLL is missing, the host can fall back to the base module for fixed NVIDIA Standard.
+Keep the original filenames. Controls checks the custom host and Auto DLL before offering Auto.
+If the option is missing, verify the complete runtime set and reopen Controls. A previously saved
+Auto choice can still be shown as unavailable. Select a fixed mode if you need FG on that installation.
 
-## Image quality
+### Optical-flow backend and preset
 
-Choose **Globals** in the custom runtime to edit these two settings. Each **Apply** button saves its own value.
+**NVIDIA (default)** is the starting point. **FidelityFX (full resolution)** is experimental.
+Compare motion around moving objects and newly visible edges. An unsupported backend can leave
+FG unavailable for the session.
 
-- **CAS sharpening (%)** ranges from 0 to 100. Zero turns sharpening off. Changes can apply during play.
-- **FSR render scale (%)** ranges from 50 to 100 per eye dimension. 100 uses the native render scale. Restart the game after changing it.
+In a game profile with NVIDIA selected, **NVIDIA flow preset** offers **Fast**, **Medium** and
+**Slow**. Medium is the default. Fast can reduce optical-flow work at a motion-quality cost.
+Slow can use more GPU time. Save and restart the game after changing the preset.
+
+![Example 4× game profile with the NVIDIA Slow preset](images/controls-game-profile.png)
 
 ## Requested reconstruction mode
 
-The **Requested reconstruction mode** selector saves an independent request:
+- **Standard** uses color only. No game depth is required.
+- **Depth assist** requests help from game depth on NVIDIA. This is the default for an unset request.
+- **Depth reconstruction (experimental)** requests reconstruction when the NVIDIA path and usable
+  game depth support it.
 
-- **Standard** uses color-only frame generation.
-- **Depth assist** requests depth assistance on the NVIDIA backend.
-- **Depth reconstruction (experimental)** requests reconstruction when the runtime and usable depth support it.
+When the backend or available depth cannot support the request, the runtime can use color-only FG.
+The saved selection alone cannot confirm which path a frame used. See the
+[reconstruction mode guide](DEPTH-MODES.md).
 
-An absent request defaults to Depth assist; existing explicit Standard,
-Depth assist or reconstruction preferences remain unchanged. Unsupported backends
-or unusable depth fall back to standard FG. The selector reports the saved request,
-not the active runtime path. Apply changes on the next game launch.
+## Live runtime status
 
-Globals save immediately. Game choices remain drafts until **Save game profile**;
-Reset restores inheritance without resetting other NR or FG preferences.
-See the [reconstruction mode guide](DEPTH-MODES.md) for support and fallback details.
+Launch the game normally and allow two samples for rates to appear. If several sessions are active,
+select the game on the **Live runtime** card. This selection is independent of the profile editor.
+Stock VDXR does not publish this custom status.
+
+| Readout | How to interpret it |
+| --- | --- |
+| **Configured FG** | The session's startup request. **Configured FG Auto** stays the same while the multiplier changes. |
+| **effective FG** | In Auto, the multiplier for the latest captured group. It can show **off** during native rendering, startup or a bypass. |
+| **NR active** and **synthetic active** | Recent NR processing and synthetic handoffs respectively. A saved switch alone cannot confirm either. |
+| **App accepted** | Application frames accepted per second. |
+| **PC submissions** | Successful PC handoffs to Virtual Desktop per second, including repeats. |
+| **Distinct images** | PC handoffs per second after removing repeated known image identities. This is based on source and role, without comparing pixels. |
+| **Early prepared** and **used** | Early optical-flow preparations and how many FG consumed. Eligible D3D11 sessions with NR and NVIDIA FG can use this path. |
+| **Latest FG route** | How the latest frame entered FG. Priming, busy, ineligible or unavailable can explain why no synthetic image appeared. |
+| **Guides provided to FG** | Depth inputs bound for FG. Their presence alone cannot establish usable depth or a visible improvement. |
+| **Saved running EXE** | Settings for the running game. **FG restart pending** compares mode, backend and reconstruction with the startup request. |
+
+A large gap between **PC submissions** and **Distinct images** can indicate repeated images.
+These counters measure PC activity. They cannot measure headset scanout or end-to-end latency.
+Missing or inconsistent samples can show **unavailable**. The restart indicator does not cover
+flow presets or NR model weights. Restart after changing either, even if the startup request matches.
+
+## Controls and when they apply
+
+| Control | Range or scope | When it applies |
+| --- | --- | --- |
+| Runtime | Stock VDXR or Custom VDXR | Next game launch |
+| Enable NR | On or off | During play after saving |
+| NR style (0–2) | Numbered style selection | During play after saving |
+| NR strength, Local tone, Structure detail, Skin detail | 0–100 each | During play after saving |
+| NR processing resolution (%) | 50–100% | During play after saving |
+| NR coverage (%) | 0–100% requested, 10% effective minimum | During play after saving |
+| NR model weights | Game profile only | Restart the game |
+| FG mode, backend, requested reconstruction | Globals or game profile | Restart the game |
+| NVIDIA flow preset | NVIDIA game profile only | Restart the game |
+| CAS sharpening (%) | Globals only, 0–100% | During play after Apply |
+| FSR render scale (%) | Globals only, 50–100% | Restart the game after Apply |
+
+The NR sliders are disabled while NR is off. Global coverage and processing changes save after
+a short pause while dragging. In game scope, click **Save game profile**. Check the status line
+after a change. If a save fails, reopen the scope and verify the displayed values.
+
+## NR coverage and processing
+
+NR requires compatible NVIDIA hardware and your own compatible, licensed `nvngx_dlssnr.dll`
+beside the host. Neither the runtime nor Controls includes or downloads NVIDIA NR binaries,
+model weights, private FP8 components or third-party game or streaming binaries.
+
+For compositor NR, start with 100% coverage and 80% processing. Compare with 100% processing
+at the same game resolution. Check faces, hair, dark areas and motion before settling on a pair.
+
+- **Coverage** selects a centered rectangle in each eye. A value of 95% selects 95% of the
+  width and 95% of the height. The runtime preserves the original image and alpha outside it.
+- **Processing** scales the width and height within that rectangle. At 95% coverage and 80%
+  processing, the nominal work area is `(0.95 × 0.80)²`, about 58% of a full eye. Actual cost
+  also depends on model work, scaling and synchronization.
+- At reduced processing, the runtime reconstructs the result at native size. With partial
+  coverage, the effect fades inside the crop boundary. Full coverage has no crop edge.
+  At 100% processing the runtime uses native NR. Zero NR strength preserves the original RGB.
+
+The sliders control compositor NR independently of game pixel density and FSR render scale.
+On a supported native DLSS path that runs NR before upscaling, the game chooses the input size.
+The appearance controls still apply. The displayed compositor percentages do not establish
+the model's actual working dimensions on that path.
+
+## NR model weights
+
+Leave **NR model weights** at **Stock B** unless you have independently supplied the compatible
+optional files. The two **StrongB** choices and **FP8 Two-pass-in-one** are per-game requests.
+Selecting a name does not install a model or prove that it loaded.
+
+Choose the game, change **NR model weights**, click **Save game profile** and fully restart the game.
+Changing only the weights preserves all other inherited settings. If the optional files are missing
+or incompatible, the runtime can fall back to Stock B or bypass NR. To return to the default,
+choose **Stock B**, save and relaunch.
+
+## Image quality
+
+Select **Globals** with **Custom VDXR** active. Each **Apply** button saves only its own value.
+
+- **CAS sharpening (%)** changes sharpening during play. Zero turns sharpening off.
+- **FSR render scale (%)** changes the render scale per eye dimension. 100% is native.
+  Restart the game after applying a change.
 
 ## Switch between stock and custom VDXR
 
-Keep **VDXR** selected in Streamer's existing three-choice menu. The Runtime
-selector in this app controls the bundled runtime's development redirect; it does
-not add a fourth entry to Streamer's menu or replace a running game's DLL.
+Keep **VDXR** selected in Streamer. Close the game, choose **Stock VDXR** to use the official
+runtime or **Custom VDXR** to use the separate installation, then relaunch. The choice saves
+immediately and preserves NR, FG and controller settings. A running game keeps its loaded runtime.
 
-Choose **Custom VDXR** to use the guarded, separately installed runtime, or
-**Stock VDXR** to return to the official route. Without optional prepared launch libraries this removes only the redirect;
-with them, Controls coordinates the corresponding launch routes as described in the [side-by-side guide](SIDE-BY-SIDE-RUNTIME.md).
-The ordinary install does not create those libraries. Changes save immediately; there is no Apply
-button. NR, FG and controller settings are preserved in either direction. Resetting
-NR settings does not change the selected runtime.
+A runtime-only installation changes the next-launch redirect and leaves SteamVR routes alone.
+An optional prepared launch-library setup can also switch its matching routes and restart Streamer.
+If prompted, reconnect the headset. The normal install does not prepare launch libraries.
+See the [side-by-side guide](SIDE-BY-SIDE-RUNTIME.md).
 
-Custom selection requires the side-by-side installer metadata and a matching host
-DLL. A missing or mismatched installation is reported instead of writing an
-unverified redirect. An unfamiliar existing override is shown separately rather
-than presented as stock. The displayed choice describes the saved request for the
-next VR launch, not proof of the runtime currently loaded by a running game.
-
-The runtime selector uses the 64-bit
-`HKEY_LOCAL_MACHINE\SOFTWARE\VirtualDesktop-OpenXR` key. NR/FG appearance settings
-continue to use `HKEY_LOCAL_MACHINE\SOFTWARE\Virtual Desktop, Inc.\OpenXR`.
-
-## Frame generation without NR
-
-Leave **Enable NR** off, choose OFXR 2×, 3× or 4×, and restart the game. OFXR then processes
-the ordinary final stereo images. Selecting **Off** disables OFXR while retaining the
-selected ordinary or NR processing path.
-
-![VDXR Controls showing NR off with OFXR 3× and NVIDIA selected](images/controls-fg-only.png)
-
-NVIDIA is the default optical-flow backend. FidelityFX uses full-resolution inputs and
-remains experimental; compare head motion, occlusions and image stability before
-choosing it for regular play. Changing the backend does not change game resolution,
-NR coverage or the NR appearance sliders.
-
-OFXR 2× can add one generated frame between real frames; 3× can add two, and 4× can add three. Eligibility
-and timing still matter: unsupported submissions or missed deadlines retain real
-frames. **The selectors show saved requests, not active runtime status or proof that
-every synthetic frame reached the headset.** Use runtime capture/log evidence when
-validating a new game; smoothness or an FPS counter alone cannot identify who supplied
-the frames.
+Controls checks the managed host path and the adjacent manifest before selecting Custom VDXR.
+An unfamiliar override is identified separately. The runtime selector uses the 64-bit
+`HKEY_LOCAL_MACHINE\SOFTWARE\VirtualDesktop-OpenXR` key. Profiles and appearance settings use
+`HKEY_LOCAL_MACHINE\SOFTWARE\Virtual Desktop, Inc.\OpenXR`.
 
 ## Scope and troubleshooting
 
-- These settings affect games that actually reach the patched VDXR runtime. A native
-  Oculus or SteamVR game needs a compatible translation path; installing this app does
-  not reroute it. See the [game routing guide](GAME-COMPATIBILITY.md).
-  **Frame Launcher's separate SteamVR route is unaffected.**
-- The app does not control streaming codecs, bandwidth, headset refresh rate, SSW or
-  game pixel density. Make those changes in Virtual Desktop, the headset or the game.
-- If a change fails to save, read the status line and confirm administrator access.
-  Opening the app alone does not make a missing runtime or NR component available.
-- If FG causes artifacts or a startup problem, select **Off** and restart the game.
-  NR can remain enabled independently. Rapid head motion can still reveal interpolation
-  artifacts; this is an experimental build.
-- If NR loses too much detail at a reduced percentage, return processing to **100%**
-  while retaining your chosen coverage, or disable NR to compare. Installation preserves saved appearance settings.
-- You can close the controls window during gameplay. To remove the app, delete its
-  extracted folder; the saved runtime settings remain.
+- If a change has no effect, check the selected runtime, the running EXE path and the game's
+  saved overrides. Native Oculus or OpenVR games may need a compatible translation path.
+  See the [game routing guide](GAME-COMPATIBILITY.md).
+- If settings are disabled, check **Custom VDXR** and the status line. Missing or invalid settings
+  can show a fallback without overwriting the stored request. Invalid required settings can disable
+  NR or FG. **Reset game profile** removes game overrides. A mismatched profile identity blocks edits
+  and reset to protect another executable's settings.
+- If motion shows ghosting or input feels delayed, compare with FG **Off** after a restart.
+  You can leave NR enabled. For lost NR detail, try 100% processing or toggle NR off.
+- Streaming codecs, bandwidth, display refresh and SSW remain in Virtual Desktop or headset settings.
+  Removing the extracted Controls folder leaves the runtime and saved preferences in place.
 
 ## Build and local verification
 
-From a full source checkout on Windows x64 with Python 3.13 and Tcl/Tk:
-
-Building Controls needs the pinned Python requirements below. The full regression
-command also compiles sampler shaders and requires Windows SDK **10.0.26100.0**
-(including FXC); see the [FG development guide](../tests/frame-generation.md).
+A source build requires Windows x64, Python 3.13 and Tcl/Tk. Use a fresh output directory.
+The full regression command also needs the Windows SDK **10.0.26100.0** with FXC.
 
 ```powershell
 python -m venv bin/controls-build-env
@@ -311,23 +266,17 @@ bin/controls-build-env/Scripts/python scripts/build-controls.py --output bin/con
 python -m unittest discover -s scripts/tests -v
 ```
 
-The build uses pinned PyInstaller dependencies and creates a folder bundle, its ZIP,
-source copies, license notices and a build manifest. No installed NR/VR DLL is collected.
-`BUILD.json` identifies the exact source files and interpreter used. A fresh output
-directory is required for every build.
-
-The actual EXE also supports a bounded integration check, from an elevated terminal:
+The build produces a folder bundle, ZIP, source copies, license notices and `BUILD.json`.
+The installed NR and VR libraries are excluded. To run the EXE's isolated check, open an
+elevated terminal in the extracted folder and specify a new result path.
 
 ```powershell
 .\VDXR-NR-FG-Controls.exe --self-test C:\Temp\vdxr-controls-test.json
 ```
 
-The result path must not exist. Require both process exit 0 and a nonempty JSON result
-with `passed: true`. The check creates a unique owned HKCU test key, maps HKLM only
-inside that process, exercises the actual Tk controls and Windows registry APIs, then
-restores the mapping and removes its test key. It fails closed if isolation fails.
-It does not load a graphics backend or change the real runtime settings.
+A successful check exits with code 0 and writes a nonempty JSON result with `passed` set to `true`.
+The process maps its settings to a temporary registry key and removes it afterward.
+It does not load a graphics backend or change the machine's runtime settings.
 
-The application is MIT licensed. Included Python, Tcl and Tk notices cover the bundled
-interpreter and GUI components. Tcl notice source: the upstream `core-8-6-15` tag at
-https://github.com/tcltk/tcl/blob/core-8-6-15/license.terms.
+The application is MIT licensed. Included Python, Tcl and Tk notices cover the bundled interpreter
+and GUI components. See the [upstream Tcl notice](https://github.com/tcltk/tcl/blob/core-8-6-15/license.terms).
