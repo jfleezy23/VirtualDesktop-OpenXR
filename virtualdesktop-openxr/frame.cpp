@@ -32,6 +32,9 @@
 #include "log.h"
 #include "runtime.h"
 #include "nr_model_weights.h"
+#ifdef VDXR_AUTO_NR_NVAPI
+#include "auto_nr_startup_boost.h"
+#endif
 #include "utils.h"
 
 #include "AlphaBlendingCS.h"
@@ -936,6 +939,7 @@ namespace virtualdesktop_openxr {
                 beforeSrObservation.enabled && m_usingBeforeSrNr.load(std::memory_order_acquire);
             if (m_autoFgEnabled)
                 m_fgBegunReservation.autoNrEnabled = beforeSrEnabled || m_precompositor.dlssnrSettings.enabled;
+            m_fgBegunReservation.autoReleasedStereo = false;
             if (m_autoFgEnabled && m_fgBegunReservation.shouldRender && m_sessionState == XR_SESSION_STATE_FOCUSED &&
                 m_hmdStatus.IsVisible && nr_before_sr::HasStereoProjectionWithOptionalQuads(*frameEndInfo)) {
                 // These handles and their rectangles were validated during layer processing.
@@ -944,6 +948,9 @@ namespace virtualdesktop_openxr {
                 const auto& settings = m_precompositor.dlssnrSettings;
                 auto& sample = m_fgBegunReservation;
                 sample.autoGameplay = true;
+                // Switching back to a different chain can reuse an already submitted release.
+                // Snapshot both eyes before the shared colour source is marked clean below.
+                bool releasedStereo = sample.autoMode == 1 && !sample.autoNrEnabled && sample.nativeAppFenceValue != 0;
                 for (unsigned eye = 0; eye < 2; ++eye) {
                     const auto& image = projection.views[eye].subImage;
                     const auto& chain = *reinterpret_cast<const Swapchain*>(image.swapchain);
@@ -951,10 +958,12 @@ namespace virtualdesktop_openxr {
                     sample.autoGameplay &= released != m_autoFgLastInputs[eye] &&
                                            !(chain.xrDesc.createFlags & XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT);
                     m_autoFgLastInputs[eye] = released;
+                    releasedStereo = releasedStereo && chain.dirty && chain.releaseSerial != 0;
                     sample.workload[eye * 2] = image.imageRect.extent.width;
                     sample.workload[eye * 2 + 1] = image.imageRect.extent.height;
                     sample.workload[7 + eye] = chain.xrDesc.format;
                 }
+                sample.autoReleasedStereo = sample.autoGameplay && releasedStereo;
                 sample.workload[4] = beforeSrEnabled ? 2 : settings.enabled ? 1 : 0;
                 if (beforeSrEnabled) {
                     for (unsigned i = 0; i < beforeSrObservation.inputs.size(); ++i) {
@@ -1267,6 +1276,22 @@ namespace virtualdesktop_openxr {
             lastSeenIpd = m_lastSeenIpd;
         }
 
+#ifdef VDXR_AUTO_NR_NVAPI
+        // Driver clock ramp can outlast a group after a long first model load.
+        // Scope the request to that call, including the first stereo evaluation.
+        // Never enable it from the presentation loop or on ordinary frames.
+        std::optional<AutoNrStartupBoost> startupBoost;
+        if (colour && needUplifting && !m_dlssnrResourcesInitialized && m_autoNrStartupPending) {
+            // Prime and loading projections can precede the first NR request.
+            // Consume this once per session before any fallible setup or retry.
+            m_autoNrStartupPending = false;
+            if (!m_dlssnrDevice && m_frameGenerationBackend == 0 && isD3D12Session() && m_deliveryTransport &&
+                !m_useApplicationDeviceForSubmission && !m_usingBeforeSrNr.load(std::memory_order_acquire) &&
+                m_gpuVendor == 0x10de) {
+                startupBoost.emplace().start(m_ovrSubmissionDevice.Get());
+            }
+        }
+#endif
         // FG-only and ordinary sessions do not need NGX or an NR device. Keep
         // live NR toggling by initializing before the first NR resource import.
         if (colour && needUplifting && !m_dlssnrResourcesInitialized && !initializeDlssnrResources()) {

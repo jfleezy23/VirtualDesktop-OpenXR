@@ -15,8 +15,10 @@ To compare matched fixed runs, give each run a pair_id and a comparison
 object with its own start_s, end_s and measured fields. Its interval can be
 longer than individual shadow windows. Alternatively, comparison_window
 selects one existing window by zero-based index. Only one observation per
-run contributes to comparison. Each shadow session starts at 3x (or its
-configured maximum, if lower) and sees only its recorded fixed mode.
+run contributes to comparison. A capture may provide initial_mode (2 or 3,
+within max_mode) to replay a recorded Auto start. Without this field the
+historical 3x start is capped at max_mode. The shadow sees only the recorded
+fixed mode, regardless of its startup request.
 """
 import argparse
 from collections import Counter
@@ -147,7 +149,7 @@ def observed_window(capture, window):
     start, end = window["start_s"], window["end_s"]
     if not number(start) or not number(end) or not 0 <= start < end:
         raise ValueError("Window needs a finite increasing interval")
-    for field in ("mode", "run_id", "pair_id"):
+    for field in ("mode", "run_id", "pair_id", "initial_mode"):
         if field in window and window[field] != capture.get(field):
             raise ValueError("Window contradicts fixed capture " + field)
     workload = {**capture.get("workload", {}), **window.get("workload", {})}
@@ -177,7 +179,10 @@ def replay(manifest, directory):
         if "comparison_window" in capture and "comparison" in capture:
             raise ValueError("Select only one comparison observation per run")
         rows = live_windows(capture, directory) if "live" in capture else capture["windows"]
-        controller = AutoFgController(max_mode=max_mode)
+        if "initial_mode" in capture and capture["initial_mode"] is None:
+            raise ValueError("Omit initial_mode for a historical capture")
+        controller = AutoFgController(max_mode=max_mode, initial_mode=capture.get("initial_mode"))
+        initial_mode = controller.current_mode
         history = []
         previous = None
         first = None
@@ -212,7 +217,7 @@ def replay(manifest, directory):
             arms.append(arm)
         if "comparison_window" in capture and not any(arm["run_id"] == run for arm in arms):
             raise ValueError("Comparison window does not exist in capture " + run)
-        sessions.append({"run_id": run, "observed_mode": mode, "initial_mode": min(3, max_mode),
+        sessions.append({"run_id": run, "observed_mode": mode, "initial_mode": initial_mode,
                          "last_recommendation": history[-1]["decision"], "actions": dict(actions), "history": history})
     comparisons = []
     for arm in arms:

@@ -25,7 +25,8 @@ namespace {
         ++allocationAttempts;
         const auto activeChains = allocatedChains - destroyedChains;
         if (allocationFault == L"allocation-auto-sdk-error" && activeChains == 2) {
-            return ++injectedAllocationFailures == 1 ? ovrError_MemoryAllocationFailure : ovrError_RuntimeException;
+            ++injectedAllocationFailures;
+            return ovrError_RuntimeException;
         }
         if ((allocationFault == L"allocation-auto-budget" && activeChains >= 3) ||
             (allocationFault == L"allocation-auto-too-small" && activeChains >= 2) ||
@@ -742,12 +743,18 @@ namespace virtualdesktop_openxr {
             end.layers = layers;
             const bool limitedBudget =
                 scenario == L"allocation-auto-budget" || scenario == L"allocation-auto-too-small";
-            const bool secondSdkError = scenario == L"allocation-auto-sdk-error";
-            const bool autoRetry = scenario == L"allocation-auto-retry" || limitedBudget || secondSdkError;
-            require(!autoRetry || multiplier == 4, "Auto retry begins with 4x capacity");
+            const bool sdkError = scenario == L"allocation-auto-sdk-error";
+            const bool autoRetry = scenario == L"allocation-auto-retry" || limitedBudget || sdkError;
+            const bool legacyFour = autoRetry && multiplier == 4;
             runtime.m_autoFgEnabled = autoRetry;
-            AllocationHooks failures(scenario == L"allocation-auto-retry" ? L"allocation-create" : scenario,
-                                     multiplier);
+            if (autoRetry) {
+                require(runtime.m_autoFgMaxMode == 3 && multiplier >= 3, "Auto starts with at most 3x capacity");
+                if (legacyFour)
+                    runtime.m_autoFgMaxMode = 4; // Historical 4x -> 3x rollback fixture only.
+                runtime.m_autoFgNextMode = 3;
+            }
+            const bool failFirstCreate = scenario == L"allocation-auto-retry" || (legacyFour && sdkError);
+            AllocationHooks failures(failFirstCreate ? L"allocation-create" : scenario, multiplier);
             auto cleanup = MakeScopeGuard([&] { runtime.cleanupSessionResources(); });
             const auto previousHome = dllHome;
             auto restoreHome = MakeScopeGuard([&] { dllHome = previousHome; });
@@ -809,46 +816,22 @@ namespace virtualdesktop_openxr {
                     "the intended failure fired after earlier real chains were allocated");
             require(!failure && !accepted, "optional allocation failure preserves the original NR submission");
             if (autoRetry) {
-                require(!runtime.m_frameGenerationUnavailable && !runtime.m_frameGeneration &&
-                            !runtime.m_fgTransactionForFrame.ticket.token && runtime.m_autoFgMaxMode == 3 &&
-                            runtime.m_autoFgNextMode == 3 && destroyedChains == allocatedChains &&
-                            allocatedChains == (scenario == L"allocation-auto-budget" ? 3u : 2u),
-                        "Auto retires partial 4x allocation and schedules a 3x retry without accepting work");
-                require(runtime.m_precompositor.dlssnrSettings.enabled && runtime.m_precompositor.finalColour[0] &&
-                            runtime.m_precompositor.finalColour[1] && runtime.m_layersForFrame.size() == 1,
-                        "failed Auto allocation retains both NR eyes and the original layer");
-                ++runtime.m_frameBegun;
-                runtime.m_fgBegunReservation = runtime.m_frameGenerationCadence.reserve(
-                    end.displayTime, end.displayTime + 10000000, 10000000, 3, 0);
-                runtime.m_fgBegunReservation.autoMode = 3;
-                end.displayTime = runtime.m_fgBegunReservation.currentTarget;
-                if (secondSdkError) {
-                    require(!runtime.prepareFrameGeneration(end) && runtime.m_frameGenerationUnavailable &&
-                                runtime.m_autoFgMaxMode == 3 && destroyedChains == allocatedChains &&
-                                injectedAllocationFailures == 2,
-                            "a non-memory SDK failure at 3x does not trigger a 2x allocation retry");
-                    runtime.cleanupSessionResources();
-                    cleanup.Deactivate();
-                    hw.gpu.noErrors();
-                    return;
-                }
-                if (limitedBudget) {
-                    require(!runtime.prepareFrameGeneration(end) && !runtime.m_frameGenerationUnavailable &&
-                                runtime.m_autoFgMaxMode == 2 && runtime.m_autoFgNextMode == 2 &&
-                                !runtime.m_fgTransactionForFrame.ticket.token && destroyedChains == allocatedChains,
-                            "a second allocation failure must offer the viable 2x layout");
+                // Each failed attempt owns a fresh set of chains. Check the rollback
+                // before preparing the smaller layout on the next application frame.
+                const auto partialChains = scenario == L"allocation-auto-budget" ? 3u : 2u;
+                unsigned capacity = multiplier;
+                for (;;) {
+                    require(!runtime.m_frameGeneration && !runtime.m_fgTransactionForFrame.ticket.token &&
+                                destroyedChains == allocatedChains &&
+                                allocatedChains == partialChains * injectedAllocationFailures &&
+                                injectedAllocationFailures == multiplier - capacity + 1,
+                            "Auto retires each partial allocation without accepting work");
                     require(runtime.m_precompositor.dlssnrSettings.enabled && runtime.m_precompositor.finalColour[0] &&
-                                runtime.m_precompositor.finalColour[1],
-                            "2x retry preserves both NR inputs");
-                    ++runtime.m_frameBegun;
-                    runtime.m_fgBegunReservation = runtime.m_frameGenerationCadence.reserve(
-                        end.displayTime, end.displayTime + 10000000, 10000000, 2, 0);
-                    runtime.m_fgBegunReservation.autoMode = 2;
-                    end.displayTime = runtime.m_fgBegunReservation.currentTarget;
-                    if (scenario == L"allocation-auto-too-small") {
-                        require(!runtime.prepareFrameGeneration(end) && runtime.m_frameGenerationUnavailable &&
-                                    destroyedChains == allocatedChains && injectedAllocationFailures == 3,
-                                "when even 2x cannot allocate, retire partial output and stop retrying");
+                                runtime.m_precompositor.finalColour[1] && runtime.m_layersForFrame.size() == 1,
+                            "failed Auto allocation retains both NR eyes and the original layer");
+                    if (capacity == 2 || (capacity == 3 && sdkError)) {
+                        require(runtime.m_frameGenerationUnavailable && runtime.m_autoFgMaxMode == capacity,
+                                "an exhausted layout or non-memory SDK failure stops capacity retries");
                         const auto attempts = allocationAttempts;
                         require(!runtime.prepareFrameGeneration(end) && allocationAttempts == attempts,
                                 "an exhausted Auto allocation does not churn on future frames");
@@ -857,14 +840,29 @@ namespace virtualdesktop_openxr {
                         hw.gpu.noErrors();
                         return;
                     }
+                    --capacity;
+                    require(!runtime.m_frameGenerationUnavailable && runtime.m_autoFgMaxMode == capacity &&
+                                runtime.m_autoFgNextMode == capacity,
+                            "memory pressure reduces both Auto capacity and requested mode by one");
+                    ++runtime.m_frameBegun;
+                    runtime.m_fgBegunReservation = runtime.m_frameGenerationCadence.reserve(
+                        end.displayTime, end.displayTime + 10000000, 10000000, capacity, 0);
+                    runtime.m_fgBegunReservation.autoMode = capacity;
+                    end.displayTime = runtime.m_fgBegunReservation.currentTarget;
+                    if (scenario == L"allocation-auto-retry" ||
+                        (capacity == 2 && scenario == L"allocation-auto-budget"))
+                        break;
+                    if (sdkError)
+                        allocationFault = scenario; // The historical first failure was memory pressure at 4x.
+                    require(!runtime.prepareFrameGeneration(end), "the constrained layout must still fail");
                 }
-                const auto capacity = limitedBudget ? 2u : 3u;
                 require(runtime.prepareFrameGeneration(end) && runtime.m_fgTransactionForFrame.ticket.prime &&
                             runtime.m_fgTransactionForFrame.slots.count == 1 &&
                             !runtime.m_fgPresentationBanks[0][3].ovrSwapchain &&
+                            !!runtime.m_fgPresentationBanks[0][1].ovrSwapchain == (capacity == 3) &&
                             allocatedChains - destroyedChains == capacity + 1 && runtime.m_autoFgMaxMode == capacity,
                         "the fitting Auto layout primes on the next eligible input");
-                if (limitedBudget) {
+                if (capacity == 2) {
                     auto& transaction = runtime.m_fgTransactionForFrame;
                     hw.await(*runtime.m_frameGeneration, transaction);
                     hw.retire(*runtime.m_frameGeneration, transaction);
@@ -881,7 +879,7 @@ namespace virtualdesktop_openxr {
                 }
                 runtime.cleanupSessionResources();
                 cleanup.Deactivate();
-                require(destroyedChains == allocatedChains && injectedAllocationFailures == (limitedBudget ? 2u : 1u),
+                require(destroyedChains == allocatedChains && injectedAllocationFailures == multiplier - capacity,
                         "all allocation attempts release every acquired chain once");
                 hw.gpu.noErrors();
                 std::cout << "AUTO_ALLOCATION retry_capacity=" << capacity << " cleanup_chains=" << destroyedChains
@@ -1029,7 +1027,7 @@ namespace virtualdesktop_openxr {
             BackendState state;
             BackendHooks hooks(backend, state);
             RuntimeInputRegression::seed(runtime);
-            runtime.m_frameGenerationMode = 4;
+            runtime.m_frameGenerationMode = 3;
             runtime.m_autoFgEnabled = true;
             runtime.m_autoFgNextMode = 3;
             // Hold the measurement clock after bootstrap so this scheduling fixture

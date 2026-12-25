@@ -1,4 +1,5 @@
 #include "frame_generation.h"
+#include "auto_fg_flow_observation.h"
 #include "PairCaptureNrWarmLayouts.h"
 #include "PairCaptureNrEngine.h"
 #include "PairCaptureNrPrivate.h"
@@ -77,6 +78,7 @@ namespace virtualdesktop_openxr {
         VDXRFG_ApiV5 api5{};
         VDXRFG_ApiV6 api6{};
         VDXRFG_GetDeadlineFencesV1Fn getDeadlineFences{};
+        VDXRFG_GetDeadlineFencesV2Fn getStereoDeadlineFences{};
         void* context{};
         InitInfo info;
         ComPtr<ID3D11Device5> device11;
@@ -781,8 +783,13 @@ namespace virtualdesktop_openxr {
                     }
                 }
             }
-            state->getDeadlineFences = reinterpret_cast<VDXRFG_GetDeadlineFencesV1Fn>(
-                GetProcAddress(state->module, "VDXRFG_GetDeadlineFencesV1"));
+            if (info.variableCadence) {
+                state->getStereoDeadlineFences = reinterpret_cast<VDXRFG_GetDeadlineFencesV2Fn>(
+                    GetProcAddress(state->module, "VDXRFG_GetDeadlineFencesV2"));
+                if (!state->getStereoDeadlineFences)
+                    state->getDeadlineFences = reinterpret_cast<VDXRFG_GetDeadlineFencesV1Fn>(
+                        GetProcAddress(state->module, "VDXRFG_GetDeadlineFencesV1"));
+            }
             const auto getApi6 = reinterpret_cast<VDXRFG_GetApiV6Fn>(GetProcAddress(state->module, "VDXRFG_GetApiV6"));
             if (getApi6 && api3.Submit && !info.useFidelityFxFull) {
                 auto& api6 = state->api6;
@@ -1792,20 +1799,14 @@ namespace virtualdesktop_openxr {
             }
 
             // Only the optional NVIDIA receipt separates packing from flow.
-            VDXRFG_DeadlineFencesV1 flow{};
-            flow.struct_size = sizeof(flow);
-            flow.api_version = VDXRFG_API_VERSION;
-            if (state.getDeadlineFences && state.getDeadlineFences(state.context, ticket.token, &flow) == S_OK &&
-                flow.struct_size == sizeof(flow) && flow.api_version == VDXRFG_API_VERSION &&
-                flow.token == ticket.token && flow.generation == ticket.generation &&
-                flow.previous_serial == ticket.previous_serial && flow.current_serial == ticket.current_serial &&
-                flow.pack_ready_fence && flow.flow_ready_fence && flow.pack_ready_fence != flow.flow_ready_fence &&
-                flow.pack_ready_value && flow.pack_ready_value != UINT64_MAX && flow.flow_ready_value &&
-                flow.flow_ready_value != UINT64_MAX) {
+            VDXRFG_DeadlineFencesV2 flow{};
+            if (queryAutoFgFlow(state.context, ticket, state.getStereoDeadlineFences, state.getDeadlineFences, flow)) {
                 transaction.flowInput.fence = static_cast<ID3D12Fence*>(flow.pack_ready_fence);
                 transaction.flowInput.value = flow.pack_ready_value;
-                transaction.flowDone.fence = static_cast<ID3D12Fence*>(flow.flow_ready_fence);
-                transaction.flowDone.value = flow.flow_ready_value;
+                transaction.flowDone.fence = static_cast<ID3D12Fence*>(flow.flow_ready_fence[0]);
+                transaction.flowDone.value = flow.flow_ready_value[0];
+                transaction.flowOtherEye.fence = static_cast<ID3D12Fence*>(flow.flow_ready_fence[1]);
+                transaction.flowOtherEye.value = flow.flow_ready_value[1];
             }
         }
         state.inputOwnerToken = transaction.ticket.token;

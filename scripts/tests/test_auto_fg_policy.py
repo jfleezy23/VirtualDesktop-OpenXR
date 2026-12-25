@@ -119,6 +119,219 @@ class ChronologicalGovernorTests(unittest.TestCase):
         kwargs.setdefault("workload", {**WORKLOAD, "nr_route": "off", "nr_input_size": None})
         return self.controller.observe(self.t, sample(mode, steady_seconds=seconds, **kwargs))
 
+    def test_explicit_start_obeys_cap_and_legacy_defaults(self):
+        for cap in (1, 2, 3, 4):
+            self.assertEqual(AutoFgController(max_mode=cap).current_mode, min(3, cap))
+        for cap, seed in ((1, 2), (2, 3), (3, True), (3, 2.0), (3, "2"), (3, 0), (3, 1), (4, 4)):
+            with self.subTest(cap=cap, seed=seed), self.assertRaises(ValueError):
+                AutoFgController(max_mode=cap, initial_mode=seed)
+        for hz in (90, 96, 100):
+            for seed in (2, 3):
+                controller = AutoFgController(initial_mode=seed)
+                result = controller.observe(2, {"mode": 2, "workload": {"refresh_hz": hz, "nr_route": "off"},
+                                                "visible_stable": False, "steady_seconds": 2})
+                self.assertEqual((result["requested_mode"], result["recommended_mode"]), (seed, seed))
+
+        # A first loading sample need not describe the settings at session creation.
+        controller = AutoFgController(initial_mode=2)
+        result = controller.observe(2, sample(2, visible_stable=False, steady_seconds=2))
+        self.assertEqual(result["recommended_mode"], 2)
+
+    def test_only_explicit_lower_gpu_limit_blocks_descent(self):
+        self.controller = AutoFgController(initial_mode=2)
+        for _ in range(8):
+            self.assertEqual(self.tick(2, lower_gpu_limited=True)["requested_mode"], 2)
+        for bad in (1, "true", None, False):
+            self.assertEqual(self.tick(2, lower_gpu_limited=bad)["requested_mode"], 2)
+        self.assertEqual(self.tick(2)["probe_mode"], 1)
+
+    def test_replay_cpu_probe_requires_two_windows_and_ongoing_demand(self):
+        off = dict(workload={**WORKLOAD, "refresh_hz": 90, "nr_route": "off", "nr_input_size": None},
+                   runtime_hz=90, repeat_fraction=0, worker_deadlines_ok=True, source_late=False)
+        stressed = dict(off, distinct_hz=75, p99_gap_ms=24, missed_fraction=.15, app_cpu_p75_ms=26,
+                        measured_groups=75)
+        for probe in (None, "3", 3.0, True, 1, 2, 4):
+            with self.subTest(probe=probe):
+                self.controller = AutoFgController(initial_mode=2)
+                for _ in range(2):
+                    self.assertEqual(self.tick(2, cpu_probe=probe, **stressed)["requested_mode"], 2)
+        self.controller = AutoFgController(initial_mode=2)
+        self.assertEqual(self.tick(2, cpu_probe=3, **stressed)["requested_mode"], 2)
+        self.assertEqual(self.tick(2, cpu_probe=3, **stressed)["probe_mode"], 3)
+        relief = dict(off, distinct_hz=90, p99_gap_ms=11.3, missed_fraction=0, app_cpu_p75_ms=3,
+                      measured_groups=60, app_limited=False)
+        self.assertEqual(self.tick(3, **relief)["requested_mode"], 3)
+        self.assertEqual(self.tick(3, **relief)["requested_mode"], 2)
+
+    def test_replay_native_cpu_probe_after_interruption_and_return_on_relief(self):
+        mode = 3
+        for _ in range(28):
+            mode = self.tick(mode)["requested_mode"]
+        self.assertEqual(mode, 1)
+        self.assertEqual(self.tick(1, visible_stable=False)["requested_mode"], 1)
+        for expected in (1, 1, 2):
+            result = self.tick(1, runtime_hz=0, distinct_hz=82, p99_gap_ms=13.3, measured_groups=164,
+                               p95_real_age_ms=2, app_cpu_p75_ms=11.5, repeat_fraction=0, missed_fraction=.32,
+                               native_prime_fence=3, cpu_probe=2)
+            self.assertEqual(result["requested_mode"], expected)
+        light = dict(measured_groups=120, app_cpu_p75_ms=2, repeat_fraction=0, missed_fraction=0,
+                     distinct_hz=120, p99_gap_ms=8.5, worker_deadlines_ok=True, source_late=False, app_limited=False)
+        self.assertEqual(self.tick(2, **light)["requested_mode"], 2)  # Settling.
+        self.assertEqual(self.tick(2, cpu_probe=True, **light)["requested_mode"], 2)
+        relief = self.tick(2, cpu_probe=1, **light)
+        self.assertEqual((relief["action"], relief["requested_mode"]), ("revert", 1))
+
+    def test_nr_shortfall_is_explicit_and_requires_sustained_work_during_trial(self):
+        nr, stressed = self.nr_floor_and_pressure()
+        for invalid in (None, 1, "yes", False):
+            self.assertEqual(self.tick(2, 1.05, nr_shortfall=invalid, **stressed)["requested_mode"], 2)
+        for veto in (dict(current_gpu_budget_ok=False), dict(gpu_headroom_ok=None),
+                     dict(worker_deadlines_ok=False), dict(runtime_hz=72), dict(measured_groups=6),
+                     dict(app_cpu_p75_ms=2), dict(p95_real_age_ms=None)):
+            self.assertEqual(self.short_sample(**dict(stressed, **veto))["requested_mode"], 2)
+        self.assertEqual(self.tick(2, 1.05, nr_shortfall=True, **stressed)["probe_mode"], 3)
+        self.tick(3, **nr)
+        self.assertEqual(self.tick(3, app_cpu_p75_ms=3, **nr)["action"], "revert")
+        self.assertEqual(self.short_sample(**stressed)["requested_mode"], 2)
+        for _ in range(8):
+            self.tick(2, **nr)
+        self.assertEqual(self.tick(2, 1.05, nr_shortfall=True, **stressed)["probe_mode"], 3)
+        for _ in range(4):
+            d = self.tick(3, app_cpu_p75_ms=28, nr_sustained=True, **dict(nr, p95_real_age_ms=72))
+        self.assertEqual(d["recommended_mode"], 3)
+
+    def nr_floor_and_pressure(self):
+        nr = dict(workload={**WORKLOAD, "refresh_hz": 90}, runtime_hz=90, distinct_hz=89.95,
+                  p99_gap_ms=11.3, worker_deadlines_ok=True, app_limited=False,
+                  repeat_fraction=0, missed_fraction=0)
+        mode = 3
+        for _ in range(20):
+            mode = self.tick(mode, **nr)["requested_mode"]
+        self.assertEqual(mode, 2)
+        slow = dict(nr, distinct_hz=62, p99_gap_ms=22.5, app_limited=True, measured_groups=36,
+                    slot_deadlines_ok=None, quality_ok=None, worker_deadlines_ok=None,
+                    app_cpu_p75_ms=28, repeat_fraction=.1, missed_fraction=.1)
+        return nr, slow
+
+    def short_sample(self, offset=1.05, **kwargs):
+        # Supplemental samples may overlap a regular bin. Only an accepted
+        # early probe actually consumes that bin.
+        return self.controller.observe(self.t + offset, sample(2, steady_seconds=1.05, nr_shortfall=True, **kwargs))
+
+    def test_gapped_short_sample_cannot_promote(self):
+        _, slow = self.nr_floor_and_pressure()
+        self.assertEqual(self.short_sample(10, **slow)["requested_mode"], 2)
+
+    def test_ordinary_interval_may_surround_or_overlap_short_sample(self):
+        for offset in (.25, 1.65):
+            self.setUp()
+            _, slow = self.nr_floor_and_pressure()
+            self.assertEqual(self.short_sample(offset, **slow)["probe_mode"], 3)
+
+    def test_rejected_short_sample_does_not_consume_a_trial_bin(self):
+        nr, slow = self.begin_short_nr_probe()
+        for _ in range(2):
+            self.tick(3, nr_sustained=True, app_cpu_p75_ms=28, **nr)
+        self.assertEqual(self.short_sample(**slow)["requested_mode"], 3)
+        self.assertEqual(self.tick(3, nr_sustained=True, app_cpu_p75_ms=28, **nr)["action"], "recommend")
+
+    def begin_short_nr_probe(self):
+        nr, slow = self.nr_floor_and_pressure()
+        self.assertEqual(self.tick(2, 1.05, nr_shortfall=True, **slow)["probe_mode"], 3)
+        self.tick(3, **nr)
+        return nr, slow
+
+    def test_visible_pause_cancels_pre_pause_fast_descent_evidence(self):
+        nr, slow = self.begin_short_nr_probe()
+        interrupted = self.tick(3, 2.68, unchanged_visible_pause=True, visible_stable=False, **nr)
+        self.assertEqual((interrupted["action"], interrupted["requested_mode"]), ("revert", 2))
+        for _ in range(8):
+            # Respect the retry timer without requalifying 2x.
+            self.tick(2, **dict(nr, distinct_hz=86.0))
+        self.assertEqual(self.tick(2, 1.05, nr_shortfall=True, **slow)["probe_mode"], 3)
+        for _ in range(4):
+            d = self.tick(3, nr_sustained=True, app_cpu_p75_ms=28, **dict(nr, p95_real_age_ms=72))
+        self.assertEqual(d["recommended_mode"], 3)
+        for i in range(5):
+            d = self.tick(3, app_cpu_p75_ms=3, nr_room_for_two=True, **nr)
+            self.assertEqual(d["requested_mode"], 3 if i < 4 else 2)
+
+    def test_previous_nr_floor_expires_before_light_play(self):
+        nr, _ = self.begin_short_nr_probe()
+        for _ in range(46):
+            self.tick(3, nr_sustained=True, app_cpu_p75_ms=28, **dict(nr, p95_real_age_ms=72))
+        for _ in range(2):
+            self.assertEqual(self.tick(3, app_cpu_p75_ms=3, nr_room_for_two=True, **nr)["requested_mode"], 3)
+
+    def test_early_descent_cannot_qualify_with_unknown_worker_or_gpu(self):
+        for missing in ("worker_deadlines_ok", "current_gpu_budget_ok"):
+            self.setUp()
+            nr, _ = self.begin_short_nr_probe()
+            for _ in range(3):
+                self.tick(3, nr_sustained=True, app_cpu_p75_ms=28, **dict(nr, p95_real_age_ms=72))
+            for _ in range(2):
+                d = self.tick(3, app_cpu_p75_ms=3, nr_room_for_two=True, **nr)
+            self.assertEqual(d["probe_mode"], 2)
+            self.tick(2, **nr)
+            result = self.tick(2, **{**nr, missing: None})
+            self.assertEqual((result["action"], result["requested_mode"]), ("revert", 3))
+
+    def test_ended_spike_does_not_block_ordinary_nr_promotion(self):
+        nr, slow = self.begin_short_nr_probe()
+        self.assertEqual(self.tick(3, app_cpu_p75_ms=3, **nr)["action"], "revert")
+        self.tick(2, **nr)  # Normal settling interval.
+        self.assertEqual(self.short_sample(**slow)["requested_mode"], 2)
+        for expected in (2, 2, 3):
+            d = self.tick(2, **dict(slow, measured_groups=70, slot_deadlines_ok=False))
+            self.assertEqual(d["requested_mode"], expected)
+
+    def test_attributed_worker_failure_disqualifies_early_probe(self):
+        nr, _ = self.begin_short_nr_probe()
+        for _ in range(3):
+            d = self.tick(3, nr_sustained=True, app_cpu_p75_ms=28, **dict(
+                nr, worker_deadlines_ok=False, p95_real_age_ms=30, p99_gap_ms=13, missed_fraction=4 / 180))
+            if d["action"] == "revert":
+                break
+        self.assertEqual(d["action"], "revert")
+
+    def test_single_repeat_requires_the_normal_real_age_check(self):
+        for age in (30, 72):
+            self.setUp()
+            nr, _ = self.begin_short_nr_probe()
+            for i in range(3):
+                lost = 1 / 180 if i == 1 else 0
+                d = self.tick(3, nr_sustained=True, app_cpu_p75_ms=28, **dict(
+                    nr, p95_real_age_ms=age, repeat_fraction=lost, missed_fraction=lost, distinct_hz=89.95 - lost * 90))
+            self.assertEqual(d["action"], "recommend" if age == 30 else "revert")
+
+    def test_early_nr_descent_needs_two_clean_intervals_and_cannot_shorten_startup(self):
+        nr = dict(workload={**WORKLOAD, "refresh_hz": 90}, runtime_hz=90, distinct_hz=89.95,
+                  p99_gap_ms=11.3, worker_deadlines_ok=True, app_limited=False, repeat_fraction=0,
+                  missed_fraction=0, app_cpu_p75_ms=3, nr_room_for_two=True)
+        for _ in range(3):
+            self.assertEqual(self.tick(3, **nr)["requested_mode"], 3)
+        for weak in (False, 1, "yes", None):
+            self.setUp()
+            clean, _ = self.begin_short_nr_probe()
+            for _ in range(3):
+                d = self.tick(3, nr_sustained=True, app_cpu_p75_ms=28, **dict(clean, p95_real_age_ms=72))
+            self.assertEqual(d["action"], "recommend")
+            for i in range(5):
+                d = self.tick(3, **dict(nr, nr_room_for_two=True if i % 2 == 0 else weak))
+                self.assertEqual(d["requested_mode"], 2 if i == 4 else 3)
+
+    def test_resume_probe_is_explicit_and_still_needs_fresh_gameplay(self):
+        requested = 3
+        for _ in range(35):
+            requested = self.tick(requested)["requested_mode"]
+        self.assertEqual(requested, 1)
+        slow = dict(runtime_hz=0, distinct_hz=42, p99_gap_ms=24, repeat_fraction=0.,
+                    measured_groups=84, gpu_headroom_ok=False, app_limited=True, native_prime_fence=3)
+        for invalid in (None, True, 1, 4, "3"):
+            self.assertEqual(self.tick(1, resume_probe=invalid, **slow)["requested_mode"], 1)
+        for expected in (1, 1, 3):
+            self.assertEqual(self.tick(1, resume_probe=3, **slow)["requested_mode"], expected)
+
     def test_nr_workload_floor_keeps_legacy_capture_route_and_explicit_setting_distinct(self):
         for route, fields, expected in (
             ("compositor", {}, 2), ("pre_dlss", {}, 2), ("off", {}, 1),
@@ -244,14 +457,17 @@ class ChronologicalGovernorTests(unittest.TestCase):
                 requested = result["requested_mode"]
             self.assertEqual(self.controller.current_mode, expected)
 
-    def test_only_a_real_epoch_change_reboots_an_established_lower_mode(self):
+    def test_same_rate_epoch_retains_qualified_mode_and_new_rate_reseeds(self):
         requested = 3
         for _ in range(24):
             result = self.tick(requested, epoch=1)
             requested = result["requested_mode"]
         self.assertEqual(self.controller.current_mode, 1)
         self.assertEqual(self.tick(1, epoch=1, visible_stable=False)["requested_mode"], 1)
-        self.assertEqual(self.tick(1, epoch=2, visible_stable=False)["requested_mode"], 3)
+        self.assertEqual(self.tick(1, epoch=2, visible_stable=False)["requested_mode"], 1)
+        off = {**WORKLOAD, "nr_route": "off", "nr_input_size": None, "refresh_hz": 96}
+        self.assertEqual(self.tick(1, epoch=2, workload=off, visible_stable=False)["requested_mode"], 2)
+        self.assertEqual(self.tick(2, epoch=2, visible_stable=False)["requested_mode"], 3)
 
     def test_replay_prior_fence_and_continuous_visible_prime_gap(self):
         requested = 3
@@ -290,7 +506,16 @@ class ChronologicalGovernorTests(unittest.TestCase):
         for _ in range(7):
             self.assertEqual(self.tick(3)["requested_mode"], 3)
 
+    def test_auto_ceiling_excludes_even_temporary_four(self):
+        requested = 3
+        for _ in range(70):
+            result = self.tick(requested, distinct_hz=90, p99_gap_ms=30, app_work_floor_ms=22)
+            requested = result["requested_mode"]
+            self.assertLessEqual(requested, 3)
+            self.assertLessEqual(result["recommended_mode"], 3)
+
     def test_emergency_needs_repeated_new_actual_trial_measurements(self):
+        self.controller = AutoFgController(max_mode=4)  # Explicit historical replay.
         actions = []
         requested = 3
         for _ in range(35):
@@ -307,6 +532,7 @@ class ChronologicalGovernorTests(unittest.TestCase):
         for kwargs in ({"app_limited": None}, {"p95_real_age_ms": None}, {"slot_deadlines_ok": None},
                        {"gpu_headroom_ok": False}, {"runtime_hz": 90}):
             self.setUp()
+            self.controller = AutoFgController(max_mode=4)
             metrics = {"distinct_hz": 90, "p99_gap_ms": 30, "app_work_floor_ms": 22, **kwargs}
             for _ in range(20):
                 result = self.tick(3, **metrics)
@@ -324,6 +550,7 @@ class ChronologicalGovernorTests(unittest.TestCase):
     def test_actual_lower_trial_can_prove_a_base_supply_shortfall(self):
         for groups, next_trial in ((69, 4), (112, 2), (None, 2), (-1, 2), (True, 2), (2**32 + 69, 2)):
             self.setUp()
+            self.controller = AutoFgController(max_mode=4)
             pressure = dict(distinct_hz=103, app_cpu_p75_ms=28, measured_groups=69)
             for _ in range(8):
                 result = self.tick(3, **pressure)
@@ -360,6 +587,7 @@ class ChronologicalGovernorTests(unittest.TestCase):
         self.assertEqual(self.controller.current_mode, 1)
 
     def test_without_application_floor_a_measured_lower_failure_can_unlock_emergency(self):
+        self.controller = AutoFgController(max_mode=4)
         requested, events = 3, []
         for _ in range(52):
             metrics = {"distinct_hz": 90, "p99_gap_ms": 30} if requested < 4 else {}

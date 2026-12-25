@@ -304,6 +304,8 @@ typedef HRESULT(WINAPI* VDXRFG_GetApiV6Fn)(VDXRFG_ApiV6*) VDXRFG_NOEXCEPT;
  * existing GPU dependencies that feed both optical-flow eyes and complete
  * the last eye. The fence pointers are borrowed while the ticket is live.
  * No availability is implied for an older module, a prime, or shader flow.
+ * Independent stereo eyes have no single native completion point. For
+ * these tickets the getter returns S_FALSE and clears the observation.
  * The getter does not sample either fence or submit work. */
 typedef struct VDXRFG_DeadlineFencesV1 {
     uint32_t struct_size, api_version;
@@ -315,6 +317,20 @@ typedef struct VDXRFG_DeadlineFencesV1 {
 } VDXRFG_DeadlineFencesV1;
 
 typedef HRESULT(WINAPI* VDXRFG_GetDeadlineFencesV1Fn)(void*, uint64_t, VDXRFG_DeadlineFencesV1*) VDXRFG_NOEXCEPT;
+
+/* Optional stereo observation for a live NVIDIA ticket. The two eyes have
+ * independent timelines. Both values must be reached to prove completion.
+ * Pointers are borrowed until ticket retirement. No GPU work is submitted. */
+typedef struct VDXRFG_DeadlineFencesV2 {
+    uint32_t struct_size, api_version;
+    uint64_t token, generation, previous_serial, current_serial;
+    void* pack_ready_fence;
+    uint64_t pack_ready_value;
+    void* flow_ready_fence[2];
+    uint64_t flow_ready_value[2];
+} VDXRFG_DeadlineFencesV2;
+
+typedef HRESULT(WINAPI* VDXRFG_GetDeadlineFencesV2Fn)(void*, uint64_t, VDXRFG_DeadlineFencesV2*) VDXRFG_NOEXCEPT;
 
 #ifdef __cplusplus
 }

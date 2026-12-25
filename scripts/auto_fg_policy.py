@@ -192,7 +192,10 @@ class _Window(ctypes.Structure):
         (key, ctypes.c_int) for key in ("clock_ok", "app_limited", "gpu_ok", "slot_ok", "quality_ok",
                                         "current_gpu_ok", "worker_deadlines_ok", "source_late")
     ] + [("interrupted", ctypes.c_bool), ("nr_enabled", ctypes.c_int), ("app_cpu_p75_ms", ctypes.c_double),
-         ("measured_groups", ctypes.c_uint)]
+         ("measured_groups", ctypes.c_uint), ("resume_probe", ctypes.c_int), ("nr_shortfall", ctypes.c_bool),
+         ("nr_sustained", ctypes.c_bool), ("nr_room_for_two", ctypes.c_bool),
+         ("cpu_probe", ctypes.c_int), ("lower_gpu_limited", ctypes.c_bool),
+         ("long_pause", ctypes.c_bool)]
 
 
 def _msvc_environment():
@@ -241,6 +244,8 @@ def _replay_library():
     dll = ctypes.CDLL(str(library))
     dll.replay_create.argtypes = [ctypes.c_int]
     dll.replay_create.restype = ctypes.c_void_p
+    dll.replay_create_seeded.argtypes = [ctypes.c_int, ctypes.c_int]
+    dll.replay_create_seeded.restype = ctypes.c_void_p
     dll.replay_destroy.argtypes = [ctypes.c_void_p]
     dll.replay_destroy.restype = None
     dll.replay_observe.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Window)] + [ctypes.POINTER(ctypes.c_int)] * 3
@@ -256,14 +261,19 @@ class AutoFgController:
 
     Recorded epoch changes and changes to known workload fields start a new
     generation. A trial needs measurements of the requested mode to qualify.
+    Archives default to 3x within the cap unless an initial_mode is recorded.
     """
 
-    def __init__(self, max_mode=4):
+    def __init__(self, max_mode=3, initial_mode=None):
         if not _mode(max_mode):
             raise ValueError("max_mode must be an integer in 1..4")
-        self.current_mode = min(3, max_mode)
+        if initial_mode is not None and (type(initial_mode) is not int or initial_mode not in (2, 3)
+                                         or initial_mode > max_mode):
+            raise ValueError("initial_mode must be 2 or 3 and cannot exceed max_mode")
+        self.current_mode = min(3, max_mode) if initial_mode is None else initial_mode
         self._dll = _replay_library()
-        self._handle = self._dll.replay_create(max_mode)
+        self._handle = (self._dll.replay_create(max_mode) if initial_mode is None
+                        else self._dll.replay_create_seeded(max_mode, initial_mode))
         if not self._handle:
             raise MemoryError("could not create replay governor")
         self._release = weakref.finalize(self, self._dll.replay_destroy, self._handle)
@@ -316,6 +326,8 @@ class AutoFgController:
         hz = fields.get("refresh_hz", math.nan)
         clock_ok = int(abs(clock - hz) <= hz * 0.015) if math.isfinite(clock) and math.isfinite(hz) else -1
         groups = observation.get("measured_groups")
+        probe = observation.get("resume_probe")
+        cpu_probe = observation.get("cpu_probe")
         window = _Window(end, duration, hz, number("distinct_hz"), number("p99_gap_ms"), number("repeat_fraction"),
                          number("missed_fraction"), number("p95_real_age_ms"), number("app_work_floor_ms"),
                          self._epoch, observation.get("mode") if _mode(observation.get("mode")) else 0,
@@ -323,7 +335,12 @@ class AutoFgController:
                          clock_ok, flag("app_limited"), flag("gpu_headroom_ok"), flag("slot_deadlines_ok"), flag("quality_ok"),
                          flag("current_gpu_budget_ok"), flag("worker_deadlines_ok"), flag("source_late"),
                          interrupted, nr_enabled, number("app_cpu_p75_ms"),
-                         groups if type(groups) is int and 0 < groups <= 0xffffffff else 0)
+                         groups if type(groups) is int and 0 < groups <= 0xffffffff else 0,
+                         probe if type(probe) is int and probe in (2, 3) else 0,
+                         observation.get("nr_shortfall") is True, observation.get("nr_sustained") is True,
+                         observation.get("nr_room_for_two") is True,
+                         cpu_probe if type(cpu_probe) is int and cpu_probe in (1, 2, 3) else 0,
+                         observation.get("lower_gpu_limited") is True, observation.get("long_pause") is True)
         action, requested, stable = (ctypes.c_int() for _ in range(3))
         if {"native_trial_witness", "unchanged_visible_pause", "native_prime_fence"} & observation.keys():
             # Older captures omit all three fields and retain their original ABI/decision path.

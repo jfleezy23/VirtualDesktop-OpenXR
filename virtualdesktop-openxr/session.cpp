@@ -429,11 +429,18 @@ namespace virtualdesktop_openxr {
         const auto startupSettings = vdxr_profiles::readCurrent(xr::utf8_to_wide(RegPrefix));
         const auto requestedFrameGeneration = startupSettings.get("FrameGenerationMode").value_or(0);
         m_autoFgEnabled = m_useAsyncSubmission && requestedFrameGeneration == 5;
-        m_autoFgNextMode = m_autoFgEnabled ? 3u : 0u;
-        m_autoFgMaxMode = 4;
+        // A lower Auto starting mode leaves the full allocation ceiling available.
+        constexpr uint32_t autoLimit = vdxr::auto_fg::DefaultMaxMode;
+        const bool nrOnOrUnknown = !startupSettings.nrValid || startupSettings.get("DLSSNR_Enabled").value_or(1) != 0;
+        const auto startupRate =
+            m_autoFgEnabled ? ovr_GetHmdDesc(m_ovrSession).DisplayRefreshRate : m_displayRefreshRate;
+        m_autoFgNextMode =
+            m_autoFgEnabled ? static_cast<uint32_t>(vdxr::auto_fg::startingMode(startupRate, nrOnOrUnknown, autoLimit))
+                            : 0u;
+        m_autoFgMaxMode = autoLimit;
         m_autoFgLastInputs = {};
         m_frameGenerationMode =
-            m_autoFgEnabled ? 4
+            m_autoFgEnabled ? autoLimit
             : m_useAsyncSubmission &&
                     (requestedFrameGeneration == 2 || requestedFrameGeneration == 3 || requestedFrameGeneration == 4)
                 ? static_cast<uint32_t>(requestedFrameGeneration)
@@ -452,6 +459,7 @@ namespace virtualdesktop_openxr {
         m_autoFgNextMode = 0;
         m_frameGenerationMode = 0;
 #endif
+        m_autoNrStartupPending = m_autoFgEnabled;
         m_frameGenerationUnavailable = false;
         m_fgDepthGuidanceRequested = false;
         m_fgDepthModeFallbackWarned = false;
@@ -494,8 +502,7 @@ namespace virtualdesktop_openxr {
                                m_frameGenerationBackend,
                                m_frameGenerationDepthMode,
                                api,
-                               m_displayRefreshRate > 0 ? static_cast<uint64_t>(m_displayRefreshRate * 1000.f + .5f)
-                                                        : 0};
+                               startupRate > 0 ? static_cast<uint64_t>(startupRate * 1000.f + .5f) : 0};
         m_liveStatus.start(m_liveConfiguration);
 
         return XR_SUCCESS;

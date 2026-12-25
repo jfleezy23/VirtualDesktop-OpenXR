@@ -82,6 +82,21 @@ class ArchiveTests(unittest.TestCase):
         window, = self.reduce([snapshot(0), snapshot(5)], evidence=[evidence])
         self.assertEqual(window["phase"], "sampling_gap")
 
+    def test_recorded_start_is_independent_of_fixed_mode_and_legacy_archive_default(self):
+        capture = {"run_id": "legacy", "mode": 3, "workload": {"nr_route": "off", "refresh_hz": 90},
+                   "windows": [{"start_s": 0, "end_s": 2, "visible_stable": False}]}
+        seeded = {**capture, "run_id": "seeded", "initial_mode": 2}
+        legacy, current = replay.replay({"max_mode": 3, "captures": [capture, seeded]}, Path("."))["sessions"]
+        self.assertEqual((legacy["initial_mode"], legacy["last_recommendation"]["requested_mode"]), (3, 3))
+        self.assertEqual((current["initial_mode"], current["last_recommendation"]["requested_mode"]), (2, 2))
+        self.assertEqual(current["observed_mode"], 3)
+        with self.assertRaises(ValueError):
+            replay.replay({"max_mode": 1, "captures": [seeded]}, Path("."))
+        with self.assertRaises(ValueError):
+            replay.replay({"captures": [{**seeded, "initial_mode": None}]}, Path("."))
+        with self.assertRaises(ValueError):
+            replay.observed_window(seeded, {**seeded["windows"][0], "initial_mode": 3})
+
     def test_fixed_mode_cannot_supply_evidence_for_shadow_trial(self):
         workload = {"game": "fixture", "scene": "one", "refresh_hz": 90, "output_size": [64, 64],
                     "nr_input_size": [64, 64], "nr_route": "compositor", "fg_backend": "fixture",

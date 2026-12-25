@@ -122,7 +122,7 @@ namespace virtualdesktop_openxr {
         ID3D12Fence* producerFence{};
         uint64_t producerValue{};
         // Diagnostic references owned by this ticket through submission.
-        FrameGenerationDeadlineFence flowInput, flowDone, firstSynthetic, fullOutput;
+        FrameGenerationDeadlineFence flowInput, flowDone, flowOtherEye, firstSynthetic, fullOutput;
         std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>, 4> destinations;
         bool nrEnabled{};
     };

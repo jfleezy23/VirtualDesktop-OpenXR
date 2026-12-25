@@ -28,6 +28,7 @@
 #include "framework/dispatch.gen.h"
 
 #include "accessibility.h"
+#include "auto_fg_policy.h"
 #include "frame_generation.h"
 #include "delivery_transport.h"
 #include "live_status.h"
@@ -1011,8 +1012,9 @@ namespace virtualdesktop_openxr {
 
         uint32_t m_frameGenerationMode{}; // Fixed mode or allocated capacity in an Auto session.
         bool m_autoFgEnabled{};
+        bool m_autoNrStartupPending{}; // First NR resource setup attempt only, owned by xrEndFrame.
         std::array<std::pair<XrSwapchain, uint64_t>, 2> m_autoFgLastInputs{};
-        std::atomic<uint32_t> m_autoFgNextMode{}, m_autoFgMaxMode{4};
+        std::atomic<uint32_t> m_autoFgNextMode{}, m_autoFgMaxMode{vdxr::auto_fg::DefaultMaxMode};
         uint32_t m_frameGenerationBackend{};
         uint32_t m_frameGenerationNvidiaFlowPreset{};
         uint32_t m_frameGenerationDepthMode{1};
