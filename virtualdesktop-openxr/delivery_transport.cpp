@@ -359,9 +359,9 @@ namespace virtualdesktop_openxr {
         return batch;
     }
 
-    void DeliveryTransport::copy(const Batch& batch) {
+    bool DeliveryTransport::copy(const Batch& batch, int retainedDepthIndex) {
         if (batch.images.empty())
-            return;
+            return true;
         auto sdk = sdkLease("Copy");
         auto& s = *m_state;
         std::lock_guard<std::recursive_mutex> lock(s.metadata);
@@ -380,10 +380,24 @@ namespace virtualdesktop_openxr {
                       "Replayed, foreign or changed native transport receipt");
         }
         try {
+            if (retainedDepthIndex >= 0) {
+                const auto& image = batch.images.front();
+                auto& c = *image.owner;
+                CHECK_MSG(batch.images.size() == 1 && c.kind == ChainKind::frameGenerationDepth,
+                          "Retained depth requires one FG depth receipt");
+                // Check the actual destination under the SDK lease, before
+                // enqueueing anything. Do not consume the receipt on collision.
+                int target{};
+                CHECK_OVRCMD(ovr_GetTextureSwapChainCurrentIndex(s.session, c.native, &target));
+                if (target == retainedDepthIndex || target != image.sourceIndex)
+                    return false;
+                c.nativeTarget = target;
+            }
             CHECK_HRCMD(s.targetContext->Wait(s.sourceOnTarget.Get(), batch.sourceReady));
             for (const auto& image : batch.images) {
                 auto& c = *image.owner;
-                CHECK_OVRCMD(ovr_GetTextureSwapChainCurrentIndex(s.session, c.native, &c.nativeTarget));
+                if (retainedDepthIndex < 0)
+                    CHECK_OVRCMD(ovr_GetTextureSwapChainCurrentIndex(s.session, c.native, &c.nativeTarget));
                 CHECK_MSG(c.nativeTarget >= 0 && static_cast<size_t>(c.nativeTarget) < c.nativeImages.size() &&
                               image.sourceIndex >= 0 &&
                               static_cast<size_t>(image.sourceIndex) < c.presentationAliases.size(),
@@ -408,6 +422,7 @@ namespace virtualdesktop_openxr {
             s.unknown = true;
             throw;
         }
+        return true;
     }
     void DeliveryTransport::commitCopied(const Batch& batch) {
         if (batch.images.empty())

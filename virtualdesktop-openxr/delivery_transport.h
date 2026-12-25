@@ -61,7 +61,9 @@ namespace virtualdesktop_openxr {
         Batch prepare(const std::vector<ovrTextureSwapChain>& selected, uint64_t serial);
         // Submission owner only. A current batch's S wait must not be queued
         // ahead of older ready FG work on P.
-        void copy(const Batch& batch);
+        // A protected copy is a single FG depth transfer. False leaves the
+        // receipt untouched for B if the native destination is unsafe to reuse.
+        bool copy(const Batch& batch, int retainedDepthIndex = -1);
         void commitCopied(const Batch& batch);
         void execute(const Batch& batch);
         bool fgDepthReady(const Batch& batch);
