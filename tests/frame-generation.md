@@ -20,11 +20,22 @@ Auto requires asynchronous submission. The host reserves the active number of sl
 frame group. Its module can accept different group sizes within the same session. A multiplier
 change affects a subsequent group. With NR enabled, the lower target is 2×. When NR is off,
 Auto can also test native delivery. CPU coverage below 85% is insufficient to veto a lower trial
-based on CPU time. A 4× trial must also satisfy the real-frame age limits.
+based on CPU time. Auto is capped at 3×. Select fixed 4× explicitly to request four slots.
+
+Auto checks both eye fences when the NVIDIA module exposes stereo timing. Fixed 3× and Auto
+at 3× can stage the second generated image after a visible replay of the first slot. The runtime
+protects the retained colour and depth images and schedules the real image first. Fixed 3×
+requires the generated copy to complete before the midpoint to the real frame.
+
+For the optional NVIDIA startup and transition hints, use the NVIDIA NVAPI SDK at commit
+`70d337db9186e968eab622f7e786de7e437faf3d` under `external/nvapi` on Windows x64.
+The project detects `nvapi.h` and `amd64/nvapi64.lib`. Without them, these hints are omitted.
+The release's corresponding-source ZIP includes the exact build instructions and input hashes.
 
 Run the policy and archive tests from the repository root with
 `python -m unittest discover -s scripts/tests -p "test_auto_fg*.py" -v`. Build each of
-`tests/auto_fg_policy_regression.cpp`, `tests/auto_fg_measurements_regression.cpp` and
+`tests/auto_fg_policy_regression.cpp`, `tests/auto_fg_measurements_regression.cpp`,
+`tests/auto_fg_flow_observation_regression.cpp` and
 `tests/auto_fg_deadline_attribution_regression.cpp` separately in an x64 developer prompt
 with MSVC `/std:c++20 /EHsc /O2 /MT /W4 /WX /fp:precise /DNOMINMAX`, then run each executable.
 

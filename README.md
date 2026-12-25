@@ -3,15 +3,16 @@
 Run compatible OpenXR games through Virtual Desktop on Windows. This community fork adds optional
 neural rendering (NR), **OFXR 2×, 3× and 4× frame generation** and profiles for individual games.
 
-**New in 2026.12.20.1** · [Auto FG](docs/NR-FG-CONTROLS.md#when-to-use-auto) can adjust the multiplier
-during play. Try it on one game or keep using a fixed rate. NR and FG work independently.
+**New in 2026.12.25.1** · [Auto FG](docs/NR-FG-CONTROLS.md#when-to-use-auto) now tops out at **3×**.
+Auto and fixed 3× can recover the second generated picture when neural rendering finishes late.
+Fixed 4× remains available for games where you prefer it.
 
-**[Download NR + OFXR for Windows](https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/tag/nr-fg-2026.12.20.1)** ·
-[Install and try it](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.20.1/docs/NR-FG-QUICKSTART.md) ·
-[Controls guide](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.20.1/docs/NR-FG-CONTROLS.md) ·
-[Game routing help](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.20.1/docs/GAME-COMPATIBILITY.md)
+**[Download NR + OFXR for Windows](https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/tag/nr-fg-2026.12.25.1)** ·
+[Install and try it](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.25.1/docs/NR-FG-QUICKSTART.md) ·
+[Controls guide](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.25.1/docs/NR-FG-CONTROLS.md) ·
+[Game routing help](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.25.1/docs/GAME-COMPATIBILITY.md)
 
-[Runtime ZIP](https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/download/nr-fg-2026.12.20.1/VDXR-NR-FG-Windows-x64-2026.12.20.1.zip) · [Controls ZIP](https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/download/nr-fg-2026.12.20.1/VDXR-NR-FG-Controls-Windows-x64-2026.12.20.1.zip)
+[Runtime ZIP](https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/download/nr-fg-2026.12.25.1/VDXR-NR-FG-Windows-x64-2026.12.25.1.zip) · [Controls ZIP](https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/download/nr-fg-2026.12.25.1/VDXR-NR-FG-Controls-Windows-x64-2026.12.25.1.zip)
 
 ## Choose a starting point
 
@@ -22,11 +23,11 @@ during play. Try it on one game or keep using a fixed rate. NR and FG work indep
 | Add neural rendering | Supply the licensed NR component, enable NR and try 100% coverage at 80% processing |
 | Compare with the original picture | Turn NR and FG off, save the profile and relaunch |
 
-**Auto** usually starts at 3×, tries less generation when the game can sustain it and uses 4× only under
-heavier load. With NR off it can also try native rendering. The new recovery path helps keep fresh
-stereo images moving when NR finishes late. [Read the results and limits](docs/releases/2026.12.20.1.md#what-we-measured).
+**Auto** starts at 2× or 3× based on refresh rate and NR. It favors the lowest rate that keeps
+up during play. With NR off it can also try native rendering.
+[Read the results and limits](docs/releases/2026.12.25.1.md#what-we-measured).
 
-**Controls 2026.12.20.2** shows the configured and effective modes separately. Choose the actual game EXE,
+**Controls 2026.12.25.1** shows the configured and effective modes separately. Choose the actual game EXE,
 set **Frame generation → Mode**, then **Save game profile**. Profiles override Globals. A per-game model
 choice is optional. Keep **Stock B** unless you already have the additional files.
 
@@ -39,10 +40,10 @@ For FG with compositor NR, keep coverage at **90% or higher**. Supported combina
 settings such as **95% coverage / 80% processing** or **90% / 85%**. Reduced processing reconstructs NR inside the
 selected coverage at native output size. Game pixel density and saved face/hair/detail controls stay separate.
 Fresh settings remain **NR Off, FG Off, 100% processing and 100% coverage**. See the
-[release notes](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.20.1/docs/releases/2026.12.20.1.md)
+[release notes](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.25.1/docs/releases/2026.12.25.1.md)
 for upgrade details.
 
-![VDXR NR/FG Controls illustration](https://raw.githubusercontent.com/jfleezy23/VirtualDesktop-OpenXR/nr-fg-2026.12.20.1/docs/images/controls-overview.png)
+![VDXR NR/FG Controls illustration](https://raw.githubusercontent.com/jfleezy23/VirtualDesktop-OpenXR/nr-fg-2026.12.25.1/docs/images/controls-overview.png)
 
 *Earlier layout. The [game picker and profile guide](docs/NR-FG-CONTROLS.md#automatic-game-profiles) shows how to save per-game presets.*
 
@@ -62,8 +63,8 @@ runtime; Frame Launcher's existing SteamVR route remains separate.
 ## Try it
 
 1. Download the dated **runtime** and **Controls** ZIPs from the
-   [release](https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/tag/nr-fg-2026.12.20.1).
-   Follow the [dated quickstart](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.20.1/docs/NR-FG-QUICKSTART.md)
+   [release](https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/tag/nr-fg-2026.12.25.1).
+   Follow the [dated quickstart](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.25.1/docs/NR-FG-QUICKSTART.md)
    to install the matching runtime DLLs and metadata in `%ProgramFiles%\VDXR-NR-FG\OpenXR`.
    Streamer's original files stay in place.
 2. Extract the **entire** Controls ZIP, keep `_internal` beside the EXE, and run **VDXR-NR-FG-Controls.exe**.
@@ -79,7 +80,7 @@ runtime; Frame Launcher's existing SteamVR route remains separate.
    look for the **used** count under **Early prepared / used** in **Live runtime** to rise.
 
 If the game still uses SteamVR or native Oculus, follow the
-[game routing guide](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.20.1/docs/GAME-COMPATIBILITY.md).
+[game routing guide](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.25.1/docs/GAME-COMPATIBILITY.md).
 Some titles need a compatible translation layer or a title-specific fix; routing to VDXR does not guarantee an NR
 visual benefit. If interpolation is unsuitable, choose **FG Off**, save if editing a game profile, and restart.
 To return to the official runtime,
@@ -95,7 +96,7 @@ To rebuild a dated NR/FG release, use the corresponding-source ZIP attached to t
 used for the shipped binaries. The guides describe the current controls. Illustrations show an earlier layout.
 
 For source builds, start with [CONTRIBUTING.md](CONTRIBUTING.md). NR/FG build requirements and regression scope are
-in the [dated FG development guide](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.20.1/tests/frame-generation.md).
+in the [dated FG development guide](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.25.1/tests/frame-generation.md).
 Binary downloads include matching corresponding source and license notices; branch source may advance later.
 
 ## Credits and licenses
@@ -113,7 +114,7 @@ No F5 GPL implementation was copied; this is not F5's full temporal pipeline.
 
 The optional synthesis module builds on [djules75/OFXR-Bridge](https://github.com/djules75/OFXR-Bridge) and includes
 **LGPL-3.0** code. AMD FidelityFX and NVIDIA interface notices accompany it. See the
-[module notice](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.20.1/nr-frame-generation/NOTICE.md)
+[module notice](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.25.1/nr-frame-generation/NOTICE.md)
 for component terms and corresponding source. The runtime's MIT license does not replace those terms.
 
 This is an independent community project, provided as-is, with no Khronos conformance claim. For original runtime
