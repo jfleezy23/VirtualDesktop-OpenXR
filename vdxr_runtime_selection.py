@@ -40,6 +40,10 @@ def read_path(name):
 # These host revisions advertise the same manifest schema despite different
 # setting contracts. Only expose optional controls for a verified binary.
 HOST_FEATURES = {
+    "f87f143dc12c1f4012b103b73ddd394856024528e0bd25bb3ef13896b33a5dc3": frozenset({"nr_weights"}),
+    "9d69a859d9a7c654a420da2931d47d9efb8b1d0ea194adb176ffde10612ce7af": frozenset({"nr_weights"}),
+    "5bdf606af939143dab0a35782c7ee84e9f9f14f6699911bc83973b2bb39c527e": frozenset({"nr_weights"}),
+    "1f006a94cc0c5216ea82316158a23b143c0b8fd50c144d5fef841d80ef05aeb9": frozenset({"nr_weights"}),
     "cefeddce1e615ada347807dfe2e79d545a4e9e56ba2eeec2d2ba025859ff6d06": frozenset({"nr_weights"}),
     "1713edcea80502d510d4ba6342e959a2ffd257604b95a61f8f8ed1d3068ed204": frozenset({"auto_fg"}),
     "1b6598695dad107350d0ea73a64218ad36f532e5b0c5d817ecae2e170af4e7c4": frozenset({"nr_weights"}),
@@ -50,6 +54,14 @@ HOST_FEATURES = {
 # Auto has a separate variable-cadence module on the combined host.
 # The fixed-rate modules cannot substitute for it.
 AUTO_MODULES = {
+    "f87f143dc12c1f4012b103b73ddd394856024528e0bd25bb3ef13896b33a5dc3":
+        "c445fe36de2f4fc185469db4daf8d4d40b6af92208d1d0773dd504d47aa32140",
+    "9d69a859d9a7c654a420da2931d47d9efb8b1d0ea194adb176ffde10612ce7af":
+        "c445fe36de2f4fc185469db4daf8d4d40b6af92208d1d0773dd504d47aa32140",
+    "5bdf606af939143dab0a35782c7ee84e9f9f14f6699911bc83973b2bb39c527e":
+        "03b0366842310e903358bcab9304a9bed5ddfcd4aecfa2ae133065378da29e75",
+    "1f006a94cc0c5216ea82316158a23b143c0b8fd50c144d5fef841d80ef05aeb9":
+        "c445fe36de2f4fc185469db4daf8d4d40b6af92208d1d0773dd504d47aa32140",
     "cefeddce1e615ada347807dfe2e79d545a4e9e56ba2eeec2d2ba025859ff6d06":
         "03b0366842310e903358bcab9304a9bed5ddfcd4aecfa2ae133065378da29e75",
     "fd681397cc480116de3bda5cb153d50e5415e7a0ceab4b7d7e282409e4adcbaf":

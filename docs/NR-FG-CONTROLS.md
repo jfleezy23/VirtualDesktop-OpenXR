@@ -1,7 +1,7 @@
 # VDXR NR/FG Controls
 
-**Controls 2026.12.20.2** is the Windows x64 settings app for
-[VDXR NR/FG 2026.12.20.1](https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/tag/nr-fg-2026.12.20.1).
+**Controls 2026.12.25.1** is the Windows x64 settings app for
+[VDXR NR/FG 2026.12.25.1](https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/tag/nr-fg-2026.12.25.1).
 Use it to choose the runtime, save a game's neural rendering (NR) and PC frame generation (FG)
 settings, and see what a running game is doing. Frame generation works with NR off.
 
@@ -85,12 +85,20 @@ Try **Auto (experimental)** in one game if its rendering cost varies between qui
 scenes. Start with **NVIDIA (default)** and **Standard**. Save the profile and relaunch, then
 compare the same scenes with a fixed mode. Check how motion looks and how quickly controls respond.
 
-Auto normally starts at 3× after the first real frame. It observes active, visible stereo gameplay
-over several seconds and can try a different mode before settling. It checks how often fresh images
-arrive, whether frames meet their deadlines and how long real frames take to reach Virtual Desktop.
-It can try 2× or 4×. With NR off it can also try native rendering without generated frames.
-With NR active, its lowest requested multiplier is 2×. A running Auto session can still deliver
-individual real frames without interpolation. Limited GPU memory can reduce the available range.
+Auto uses the requested refresh rate and NR setting to choose a starting point.
+
+| Requested rate | NR off | NR on |
+| --- | --- | --- |
+| 90, 96 or 100 Hz | 2× | 3× |
+| 120 or 144 Hz | 3× | 3× |
+
+Auto measures active stereo gameplay and keeps the proven mode through loading screens.
+With NR off it can choose native, 2× or 3×. With NR on it targets 2× or 3×. GPU memory
+can narrow those choices. For 4×, select **OFXR 4×** manually in the game profile.
+
+In Auto at 3× and in fixed 3×, a late NR image can cause the first generated slot to repeat
+the previous image. If the second generated image is ready in time, VDXR can still use it
+before the new real image. Fixed 3× keeps its three slots.
 
 Auto can revert a trial if the extra images add too much delay. A trial can briefly disturb
 otherwise steady motion. A higher rate can also make controller actions feel later. If a game

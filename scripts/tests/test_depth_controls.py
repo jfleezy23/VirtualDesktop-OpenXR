@@ -158,6 +158,25 @@ class ControlsAuditTests(DepthFixture):
             self.assertEqual(values["FrameGenerationMode"], 5)
             self.assertEqual(sources["FrameGenerationMode"], "profile")
 
+    def test_fixed_four_can_override_auto_with_nr_off_or_on(self):
+        self.registry.values["FrameGenerationMode"] = (5, 4)
+        before = self.registry.values.copy()
+        with mock.patch.object(gui.runtime_selection, "host_features", return_value={"auto_fg", "nr_weights"}):
+            app = self.app()
+            for nr in (0, 1):
+                with self.subTest(nr=nr):
+                    app.profile_store.save(self.exe, {"DLSSNR_Enabled": nr})
+                    app.load_scope(self.exe)
+                    self.assertEqual(app.frame_generation.get(), gui.AUTO_LABEL)
+                    self.assertIn("OFXR 4×", app.fg_selector.cget("values"))
+                    app.fg_selector.set("OFXR 4×")
+                    app.fg_selector.event_generate("<<ComboboxSelected>>")
+                    self.assertTrue(app.save_profile())
+                    values, _ = app.profile_store.load(self.exe)
+                    self.assertEqual((values["FrameGenerationMode"], values["DLSSNR_Enabled"]), (4, nr))
+                    self.assertEqual(self.registry.values, before)
+                    app.profile_store.reset(self.exe)
+
     def test_unsupported_auto_preserved_without_saving_or_pinning_it(self):
         with mock.patch.object(gui.runtime_selection, "host_features", return_value=set(), create=True):
             self.registry.values.update(FrameGenerationMode=(5, 4))
