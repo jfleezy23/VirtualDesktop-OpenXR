@@ -152,6 +152,12 @@ namespace virtualdesktop_openxr {
             FrontierHooks hooks(backend, state, probe);
             seed(runtime, multiplier, true);
             runtime.m_autoFgEnabled = nextAuto != 0;
+            if (nextAuto) {
+                require(runtime.m_autoFgMaxMode == 3, "Auto starts with 3x capacity");
+                if (multiplier == 4)
+                    runtime.m_autoFgMaxMode = 4; // Explicit historical capacity test only.
+                runtime.m_frameGenerationMode = runtime.m_autoFgMaxMode.load();
+            }
             runtime.m_autoFgNextMode = multiplier;
             // The initial group is genuinely accepted/rejected by public Wait.
             // An expired 3X/4X candidate owns no span; its ticketless End still
@@ -214,9 +220,9 @@ namespace virtualdesktop_openxr {
                             "early public Wait blocks in capacity before its prediction sample");
                     if (nextAuto) {
                         // Re-enable synthesis for the next group. For 2x the real worker will
-                        // publish its 3x startup decision as the held group drains. For 4x
-                        // also emulate a capability downgrade while the caller is parked.
-                        if (multiplier == 4)
+                        // publish its 3x startup decision as the held group drains. For a
+                        // reduction, leave the old decision pending while changing capacity.
+                        if (multiplier > nextAuto)
                             runtime.m_autoFgMaxMode = nextAuto;
                         runtime.m_fgDesiredMultiplier = multiplier;
                     }
@@ -237,7 +243,8 @@ namespace virtualdesktop_openxr {
                           << " cap=" << runtime.m_autoFgMaxMode.load()
                           << " reserved=" << runtime.m_fgWaitedReservation.multiplier
                           << " requested=" << runtime.m_fgWaitedReservation.autoMode << '\n';
-                require(runtime.m_autoFgNextMode.load() == nextAuto, "real worker published its startup decision");
+                require(runtime.m_autoFgNextMode.load() == nextAuto && runtime.m_autoFgMaxMode.load() == nextAuto,
+                        "the real worker publishes the startup decision at the current capacity");
             }
             require(runtime.m_fgWaitedReservation.valid &&
                         runtime.m_fgWaitedReservation.multiplier == (nextAuto ? nextAuto : 1u) &&
@@ -357,7 +364,7 @@ namespace virtualdesktop_openxr {
             FrontierHooks hooks(backend, state, probe);
             seed(runtime, multiplier, true);
             runtime.m_autoFgEnabled = changeMode;
-            runtime.m_autoFgNextMode = multiplier;
+            runtime.m_autoFgNextMode = changeMode ? 4u : multiplier; // Stale request must respect the Auto ceiling.
             runtime.m_fgNextReservedNativeId = 27;
             runtime.m_fgWorkerGroupNativeId = runtime.m_fgPublishedEndNativeId = 27;
             auto cleanup = MakeScopeGuard([&] { RuntimeInputRegression::stop(runtime, state); });
@@ -365,6 +372,8 @@ namespace virtualdesktop_openxr {
             require(runtime.xrBeginFrame(reinterpret_cast<XrSession>(1), nullptr) == XR_SUCCESS,
                     "first discard control Begin succeeds");
             const auto first = runtime.m_fgBegunReservation;
+            require(!changeMode || (first.autoMode == 3 && first.multiplier == 3),
+                    "a stale 4x decision cannot reserve a fourth Auto slot");
             const unsigned next = changeMode ? 2u : multiplier;
             runtime.m_autoFgNextMode = next;
             const auto second = wait(runtime);
@@ -434,7 +443,8 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     run(L"auto-capacity-decision", [&] { Regression::published(argv[1], 2, true, true, 3); });
-    run(L"auto-capacity-limit", [&] { Regression::published(argv[1], 4, true, true, 3); });
+    run(L"auto-capacity-limit", [&] { Regression::published(argv[1], 3, true, true, 2); });
+    run(L"legacy-auto-capacity-limit", [&] { Regression::published(argv[1], 4, true, true, 3); });
     run(L"auto-discard", [&] { Regression::discard(argv[1], 3, true); });
     run(L"retained-2", [&] { Regression::retainedTwo(argv[1]); });
     if (!ran) {

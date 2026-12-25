@@ -1,7 +1,7 @@
 # Try VDXR NR and OFXR frame generation
 
-The [Windows x64 release 2026.12.20.1](https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/tag/nr-fg-2026.12.20.1)
-pairs the custom VDXR runtime with **Controls 2026.12.20.2**. You can use PC-side frame generation (FG)
+The [Windows x64 release 2026.12.25.1](https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/tag/nr-fg-2026.12.25.1)
+pairs the custom VDXR runtime with **Controls 2026.12.25.1**. You can use PC-side frame generation (FG)
 with or without neural rendering (NR). **Auto (experimental)** is optional. You can try it in one game
 while keeping your other games on their existing settings.
 
@@ -19,10 +19,10 @@ or third-party game or streaming binaries. Controls does not download them.
 ## Install once
 
 1. Close VR games. Download both ZIPs from the
-   [release](https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/tag/nr-fg-2026.12.20.1)
+   [release](https://github.com/jfleezy23/VirtualDesktop-OpenXR/releases/tag/nr-fg-2026.12.25.1)
    and verify them against the published SHA-256 checksums.
-   - `VDXR-NR-FG-Windows-x64-2026.12.20.1.zip` contains the runtime.
-   - `VDXR-NR-FG-Controls-Windows-x64-2026.12.20.1.zip` contains Controls build **2026.12.20.2**.
+   - `VDXR-NR-FG-Windows-x64-2026.12.25.1.zip` contains the runtime.
+   - `VDXR-NR-FG-Controls-Windows-x64-2026.12.25.1.zip` contains Controls build **2026.12.25.1**.
 2. Follow the [side-by-side setup](SIDE-BY-SIDE-RUNTIME.md) to install and register the runtime.
    Keep **all five files below together** in `%ProgramFiles%\VDXR-NR-FG\OpenXR`.
    Leave Streamer's official files in place. For an upgrade, back up the old set and replace it as a unit.
@@ -73,8 +73,12 @@ when a game runs steadily or when you want consistent controller response.
 3. Play through a demanding scene and a lighter one. In **Live runtime**, look for **Configured FG Auto**,
    then compare **effective FG**, **PC submissions** and **Distinct images**.
 
-Auto normally starts at 3× and can try 2× or 4×. With NR off, it can also try native rendering
-without generated frames. It measures performance over time, so changes can take several seconds.
+Auto tops out at **3×**. With NR off, it starts at 2× at 90, 96 and 100 Hz and at 3× at
+120 and 144 Hz. It can also try native rendering. With NR on, it starts at 3× and can try 2×.
+The runtime checks gameplay over several seconds and keeps the proven mode through loading screens.
+For a direct comparison, select **OFXR 3×**, save and relaunch the same scene. Fixed **4×** remains
+available manually with NR on or off.
+
 It can return to a lower multiplier when additional frames make the real image too old.
 A higher submission rate can come with more latency, repeated images or visible artifacts.
 No multiplier guarantees the headset's refresh rate. For steadier timing, switch back to a fixed
@@ -119,7 +123,7 @@ See the [game routing guide](GAME-COMPATIBILITY.md). Selecting VDXR leaves separ
 
 The host retains its MIT license. The FG modules include OFXR code under LGPL-3.0 and retain AMD
 FidelityFX and NVIDIA interface notices. See the
-[module notice](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.20.1/nr-frame-generation/NOTICE.md)
+[module notice](https://github.com/jfleezy23/VirtualDesktop-OpenXR/blob/nr-fg-2026.12.25.1/nr-frame-generation/NOTICE.md)
 and the corresponding source in the release. Thanks to
 [janblade's F5 project](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass) for the spatial
 and perceptual transfer inspiration and to [Björn Ottosson](https://bottosson.github.io/posts/oklab/)

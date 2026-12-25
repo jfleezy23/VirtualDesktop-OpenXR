@@ -2471,7 +2471,7 @@ namespace virtualdesktop_openxr {
             }
             require(value.m_precompositor.dlssnrSettings.processingResolution == nrProcessingResolution &&
                         std::abs(value.m_precompositor.dlssnrSettings.foveationSize - coverage / 100.f) < .0001f &&
-                        (requestedFrameGeneration == 5 ? value.m_autoFgEnabled && value.m_frameGenerationMode == 4 &&
+                        (requestedFrameGeneration == 5 ? value.m_autoFgEnabled && value.m_frameGenerationMode == 3 &&
                                                              value.m_liveConfiguration.fgMode == 5
                                                        : value.m_frameGenerationMode == requestedFrameGeneration),
                     "independent processing, coverage and session FG request remain explicit");
@@ -2607,13 +2607,23 @@ namespace virtualdesktop_openxr {
                       << " nextLeadMs=" << state.nextLeadMs << " evaluations=" << state.evaluations[0] << ','
                       << state.evaluations[1] << '\n';
         }
-        static void requestAutoMode(unsigned mode, bool first) {
+        static void verifyAutoStartup() {
+            const auto& value = runtime();
+            // Begin must sample the current clock, even if system discovery cached a different rate.
+            const auto hz = static_cast<double>(nativeRate);
+            const bool startAtTwo =
+                !enabled.load() && (std::abs(hz - 90) < .5 || std::abs(hz - 96) < .5 || std::abs(hz - 100) < .5);
+            require(value.m_liveConfiguration.refreshMilliHz == 1000u * nativeRate,
+                    "Auto publishes the session clock used to choose its startup mode");
+            require(value.m_autoFgNextMode == (startAtTwo ? 2u : 3u) && value.m_autoFgMaxMode == 3 &&
+                        value.m_frameGenerationMode == 3 && value.m_fgDesiredMultiplier == 1,
+                    "Auto selects its startup request independently of 3x capacity and the real-only prime");
+        }
+        static void requestAutoMode(unsigned mode) {
             auto& value = runtime();
-            require(value.m_autoFgEnabled && value.m_frameGenerationMode == 4 && value.m_liveStatus.available() &&
+            require(value.m_autoFgEnabled && value.m_frameGenerationMode == 3 && value.m_liveStatus.available() &&
                         value.m_liveConfiguration.fgMode == 5,
                     "Auto session retains the requested mode in its live configuration");
-            if (first)
-                require(value.m_autoFgNextMode == 3, "Auto initially requests 3x");
             value.m_autoFgNextMode = mode;
         }
         // Publish a new decision after the early-wait branch and before reservation.
@@ -2628,27 +2638,29 @@ namespace virtualdesktop_openxr {
                                                {3, 3, 3},
                                                {2, 3, 2},
                                                {3, 2, 3},
-                                               {4, 3, 4},
+                                               // Stale 4x decisions are clamped to 3x both
+                                               // before the early wait and after prediction.
+                                               {4, 3, 3},
                                                {3, 4, 3},
-                                               {2, 4, 4},
-                                               {4, 2, 2},
+                                               {2, 4, 2},
+                                               {4, 2, 3},
                                                {2, 3, 3, false},
-                                               {3, 4, 4, false},
+                                               {3, 4, 3, false},
                                                {2, 3, 3, true, false},
                                                {3, 2, 2, true, false},
                                                {3, 3, 3},
                                                {3, 2, 2, true, true, true}};
             auto& value = runtime();
             if (frame < 2 || frame >= 2 + 2 * std::size(cases)) {
-                requestAutoMode(3, !frame);
+                requestAutoMode(3);
                 return 3;
             }
             const auto change = cases[(frame - 2) / 2];
             if (frame % 2)
-                return change.next;
+                return (std::min)(change.next, 3u);
             value.m_hubrisFrameGeneration = change.special;
             value.m_useDeferredFrameWait = change.deferred;
-            requestAutoMode(change.from, false);
+            requestAutoMode(change.from);
             // The final transition emulates the allocator reducing capacity during Wait.
             publishAtPrediction = [next = change.next, reduce = change.reduceCapacity] {
                 if (reduce)
@@ -2674,7 +2686,7 @@ namespace virtualdesktop_openxr {
                 const bool nr = nrEnabled();
                 if (frame >= 2 && nr)
                     ++nrInputs;
-                require(value.m_liveConfiguration.fgMode == 5 && r.autoMode >= 1 && r.autoMode <= 4 &&
+                require(value.m_liveConfiguration.fgMode == 5 && r.autoMode >= 1 && r.autoMode <= 3 &&
                             nr == value.m_precompositor.dlssnrSettings.enabled,
                         "floor trial reads the real Auto configuration and current NR setting");
                 if (!frame)
@@ -2956,7 +2968,8 @@ int main(int argc, char** argv) {
         if (const auto rate = std::getenv("VDXR_FG_TEST_REFRESH_RATE")) {
             nativeRate = static_cast<unsigned>(std::stoul(rate));
             require(nativeRate == 30 || nativeRate == 60 || nativeRate == 72 || nativeRate == 80 || nativeRate == 90 ||
-                        nativeRate == 96 || nativeRate == 100 || nativeRate == 120 || nativeRate == 144,
+                        nativeRate == 96 || nativeRate == 100 || nativeRate == 110 || nativeRate == 120 ||
+                        nativeRate == 144,
                     "explicit supported test clock");
         }
         std::cout << "private backend test clock=" << nativeRate << "Hz\n";
@@ -3052,7 +3065,8 @@ int main(int argc, char** argv) {
 #ifdef VDXR_DELIVERY_REGRESSION
         Regression::selectControlledDeliveryBackend();
 #else
-        if (timingChange || (recordAuto && GetEnvironmentVariableW(L"VDXR_FG_TEST_VD_TRANSPORT", nullptr, 0)))
+        if (timingChange || ((recordAuto || delivery12 || scenario == "nr-off-4" || scenario == "bgra-4") &&
+                             GetEnvironmentVariableW(L"VDXR_FG_TEST_VD_TRANSPORT", nullptr, 0)))
             Regression::selectControlledDeliveryBackend();
 #endif
         XrGraphicsRequirementsD3D11KHR requirements{XR_TYPE_GRAPHICS_REQUIREMENTS_D3D11_KHR};
@@ -3159,6 +3173,14 @@ int main(int argc, char** argv) {
                     require(lateWaitSeconds > 0. && lateWaitSeconds <= .030, "bounded scripted Wait overshoot");
                 }
             }
+            // Discovery runs can legitimately miss the window or find the GPU busy.
+            // A calibrated exercise must positively observe the exact omitted ID.
+            const auto requireOmission = std::getenv("VDXR_FG_TEST_REQUIRE_S1_OMISSION");
+            if (requireOmission) {
+                require(!strcmp(requireOmission, "1") && recordAuto && transitionWaitTimer && nativeRate == 144 &&
+                            delayedWaitId > 1 && lateWaitSeconds > 0. && lateWaitSeconds <= .012,
+                        "S1 exercise needs a precise 144 Hz Auto injection of at most 12 ms");
+            }
             auto closeTransitionWaitTimer = MakeScopeGuard([&] {
                 if (transitionWaitTimer) {
                     CloseHandle(transitionWaitTimer);
@@ -3232,6 +3254,8 @@ int main(int argc, char** argv) {
             XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO};
             begin.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
             XR_CHECK(xrBeginSession(session, &begin));
+            if (requestedFrameGeneration == 5)
+                Regression::verifyAutoStartup();
             XrReferenceSpaceCreateInfo reference{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
             reference.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
             reference.poseInReferenceSpace.orientation.w = 1.f;
@@ -3307,6 +3331,8 @@ int main(int argc, char** argv) {
             std::array<virtualdesktop_openxr::PredictionReservation, 3> resumePromises{};
             bool queuedWait{};
             for (unsigned frame = 0; frame < maximumInputs; ++frame) {
+                // Inject an obsolete 4x request into the public Auto path.
+                // Every resulting reservation must still obey the session cap.
                 const unsigned autoMode = recordAuto ? (frame < 6    ? 3u
                                                         : frame < 14 ? 4u
                                                         : frame < 23 ? 3u
@@ -3317,7 +3343,7 @@ int main(int argc, char** argv) {
                 const auto guideSubmits = GuideApiSpy::submits.load(), guidePairs = GuideApiSpy::compatiblePairs.load();
                 VDXRFG_StatisticsV1 beforeAuto{};
                 if (autoSwitch && !timingChange) {
-                    Regression::requestAutoMode(autoMode, !frame);
+                    Regression::requestAutoMode(autoMode);
                     if (frame && !recordAuto)
                         beforeAuto = Regression::statistics();
                 }
@@ -3369,6 +3395,12 @@ int main(int argc, char** argv) {
                 XR_CHECK(xrBeginFrame(session, &fb));
                 if (recordAuto || coldSpatialFour) {
                     recordedReservations.push_back(Regression::autoReservation(true));
+                    if (recordAuto) {
+                        const auto& issued = recordedReservations.back();
+                        require(issued.multiplier <= 3 && issued.autoMode <= 3 &&
+                                    (timingChange || issued.autoMode == (std::min)(autoMode, 3u)),
+                                "Auto must never issue 4x, even on transitions");
+                    }
                     if (timingChange && frame >= 2) {
                         const auto& r = recordedReservations.back();
                         // The first capture after native has to rebuild history with B alone.
@@ -3917,13 +3949,30 @@ int main(int argc, char** argv) {
                 // may instead be skipped once the following target is reached.
                 for (const auto& [id, observed] : skippedAt) {
                     const auto expired = [&](const virtualdesktop_openxr::PredictionReservation& r) {
+                        if (recordAuto && nativeRate == 144 && delayedWaitId > 0 &&
+                            id == static_cast<uint64_t>(delayedWaitId) + 1 && id == r.nativeId &&
+                            (r.multiplier == 2 || r.multiplier == 3) && r.multiplier == r.autoMode && r.valid &&
+                            r.shouldRender && r.period == 1'000'000'000 / 144) {
+                            const auto prior = std::find_if(recordedEnds.begin(),
+                                                            recordedEnds.end(),
+                                                            [&](const auto& e) { return e.nativeId == delayedWaitId; });
+                            if (prior == recordedEnds.end() || prior->result != ovrSuccess)
+                                return false;
+                            const auto i = static_cast<size_t>(prior - recordedEnds.begin());
+                            const auto expiry = r.firstTarget + r.period / 2 + 1'000'000;
+                            return i < freshPairs.size() && freshPairs[i] &&
+                                   Regression::presentedRoles[i].second ==
+                                       static_cast<unsigned>(virtualdesktop_openxr::FrameGenerationRole::real) &&
+                                   prior->done >= expiry && prior->done < r.firstTarget + r.period &&
+                                   Regression::testSdkTime(observed) >= prior->done;
+                        }
                         return r.valid && r.shouldRender && r.multiplier == 4 && id >= r.nativeId &&
                                id - r.nativeId < 3 &&
                                Regression::testSdkTime(observed) >=
                                    r.firstTarget + static_cast<int64_t>(id - r.nativeId) * r.period;
                     };
                     require(std::count_if(recordedReservations.begin(), recordedReservations.end(), expired) == 1,
-                            "a skipped ID must be an expired synthetic slot in one 4x reservation");
+                            "only expired 4x slots or a closed 144 Hz Auto S1 after the injected B can be omitted");
                     std::cout << "GROUP_SKIP " << id << '\n';
                 }
             }
@@ -3966,9 +4015,17 @@ int main(int argc, char** argv) {
                     const auto& r = recordedReservations[i];
                     const auto mode = r.autoMode;
                     const auto& prior = recordedReservations[i - 1];
-                    require(r.firstTarget >= prior.currentTarget + r.period && r.returnedDisplayTime == r.currentTarget,
+                    // Integral 80/100 Hz periods can lose one ns on the SDK seconds
+                    // round trip. Accept it only if the original prediction agrees.
+                    const bool truncatedPrediction =
+                        (nativeRate == 80 || nativeRate == 100) &&
+                        r.firstTarget + 1 == prior.currentTarget + r.period &&
+                        r.firstTarget ==
+                            Regression::testSdkTime(clockBase.load() + r.nativeId / static_cast<double>(nativeRate));
+                    require((r.firstTarget >= prior.currentTarget + r.period || truncatedPrediction) &&
+                                r.returnedDisplayTime == r.currentTarget,
                             "the next group must honor the previous real-frame deadline and its public prediction");
-                    require(mode >= 2 && mode <= 4 && r.multiplier == mode,
+                    require(mode >= 2 && mode <= 3 && r.multiplier == mode,
                             "every scripted group has its issued width");
                     const auto g = auto_fg_test::score(r, handoffs);
                     // A delayed B can make the next S1 mathematically late.
@@ -3988,6 +4045,20 @@ int main(int argc, char** argv) {
                                     b.entered > r.currentTarget - r.period && b.returned >= b.entered &&
                                     b.returned <= r.currentTarget,
                                 "fresh B must finish in its own slot even when the previous B missed");
+                        if (nativeRate == 144 && skippedAt.count(r.nativeId)) {
+                            require(!g.complete && !g.timely && !g.lateReal && !handoffs[r.nativeId].entered,
+                                    "an omitted S1 counts as missed without a fabricated handoff");
+                            for (unsigned slot = 1; slot + 1 < mode; ++slot) {
+                                const auto& next = handoffs[r.nativeId + slot];
+                                using Role = virtualdesktop_openxr::FrameGenerationRole;
+                                const auto target = r.firstTarget + slot * r.period;
+                                require(next.id == r.nativeId + slot && next.committed &&
+                                            next.role == (slot == 1 ? Role::synthetic2 : Role::synthetic3) &&
+                                            next.entered > target - r.period && next.returned >= next.entered &&
+                                            next.returned <= target,
+                                        "S1 omission must preserve each fresh tail image at its original target");
+                            }
+                        }
                         successorChecked = true;
                     }
                     if (delayedWaitId >= 0 && static_cast<uint64_t>(delayedWaitId) >= r.nativeId &&
@@ -3995,7 +4066,9 @@ int main(int argc, char** argv) {
                         require(!g.timely, "a forced deadline miss must be scored");
                         if (static_cast<uint64_t>(delayedWaitId) == r.nativeId + mode - 1) {
                             require(g.lateReal, "a delayed real slot must be attributed to B");
-                            successorRequired = transitionWaitTimer && nativeRate == 120 && lateWaitSeconds <= .014;
+                            successorRequired =
+                                transitionWaitTimer && ((nativeRate == 120 && lateWaitSeconds <= .014) ||
+                                                        (nativeRate == 144 && lateWaitSeconds <= .012));
                         }
                         injectionScored = true;
                     }
@@ -4007,7 +4080,8 @@ int main(int argc, char** argv) {
                     std::cout << "GROUP_SCORE " << i << ' ' << mode << ' ' << g.complete << ' ' << g.timely << ' '
                               << g.lateReal << '\n';
                 }
-                for (unsigned mode : {2u, 3u, 4u}) {
+                require(groups[4] == 0, "fixed 4x must never leak into Auto");
+                for (unsigned mode : {2u, 3u}) {
                     std::cout << "GROUP_SUMMARY mode=" << mode << " groups=" << groups[mode]
                               << " complete=" << complete[mode] << " timely=" << timely[mode]
                               << " lateB=" << lateReal[mode] << '\n';
@@ -4020,9 +4094,13 @@ int main(int argc, char** argv) {
                           << " longest_ns=" << recovery.longestRecoveryNs << '\n';
                 if (delayedWaitId >= 0) {
                     require(!successorRequired || successorChecked, "the injected B needs a scored successor");
+                    if (requireOmission)
+                        require(successorChecked && skippedAt.size() == 1 &&
+                                    skippedAt.count(static_cast<uint64_t>(delayedWaitId) + 1),
+                                "calibration did not exercise exactly one closed S1 after the delayed B");
                     require(injectionScored && recovery.resumed && !recovery.pending,
                             "a forced miss must recover to a complete on-time group");
-                    if (nativeRate == 120 && lateWaitSeconds <= .012)
+                    if ((nativeRate == 120 || nativeRate == 144) && lateWaitSeconds <= .012)
                         require(recovery.resumed == 1 && recovery.longestMissRun <= 2 && skippedAt.size() <= 1,
                                 "a short injected miss must stay isolated and recover within two groups");
                 }

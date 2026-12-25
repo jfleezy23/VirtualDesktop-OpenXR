@@ -13,6 +13,11 @@ using namespace vdxr::auto_fg;
 REPLAY_EXPORT Governor* replay_create(int cap) noexcept {
     return new (std::nothrow) Governor(cap);
 }
+REPLAY_EXPORT Governor* replay_create_seeded(int cap, int initial) noexcept {
+    if (cap < 1 || cap > 4 || (initial != 2 && initial != 3) || initial > cap)
+        return nullptr;
+    return new (std::nothrow) Governor(cap, initial);
+}
 REPLAY_EXPORT void replay_destroy(Governor* governor) noexcept {
     delete governor;
 }

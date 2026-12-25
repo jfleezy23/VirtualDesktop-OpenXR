@@ -44,6 +44,7 @@ namespace {
         std::vector<ovrTextureSwapChain> destroyedChains;
         Fault fault{Fault::None};
         long long faultFrameId{-1};
+        long long notVisibleFrame{-1};
         unsigned recoverAfterFaults{};
         bool visible{true}, recenter{};
         unsigned recenterClears{};
@@ -269,6 +270,8 @@ namespace {
         if (failed)
             ++state.faultCalls;
         state.changed.notify_all();
+        if (state.notVisibleFrame >= 0 && frameId == state.notVisibleFrame && !failed)
+            return ovrSuccess_NotVisible;
         return failed ? ovrError_DisplayLost : ovrSuccess;
     }
 

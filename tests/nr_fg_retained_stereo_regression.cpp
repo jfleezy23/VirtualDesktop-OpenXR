@@ -106,6 +106,7 @@ namespace {
 } // namespace
 
 namespace virtualdesktop_openxr {
+    enum class TailCase { none, normal, early, punctual, pending, expired, crossing, lateReady, duringWait, hidden };
     enum class AutoCase { none, starvation, catchUp, leadReady, leadExpires, onlyB };
     enum class LateB {
         none,
@@ -150,7 +151,11 @@ namespace virtualdesktop_openxr {
                                    bool slowEnd,
                                    AutoCase autoCase,
                                    unsigned multiplier,
-                                   LateB late) {
+                                   LateB late,
+                                   TailCase tail,
+                                   unsigned rate) {
+            const bool testTail = tail != TailCase::none;
+            const bool releaseAtReplay = testTail && tail != TailCase::normal && tail != TailCase::duringWait;
             const bool latePrevious = late != LateB::none;
             const bool autoRecovery = autoCase != AutoCase::none;
             const bool lead = autoCase == AutoCase::leadReady || autoCase == AutoCase::leadExpires;
@@ -199,8 +204,8 @@ namespace virtualdesktop_openxr {
             }
             runtime.m_frameGeneration = std::make_unique<FrameGeneration>();
             runtime.m_fgEyeResolution = {eyeWidth, height};
-            runtime.m_idealFrameDuration = 1. / 90;
-            constexpr int64_t period = 1000000000 / 90;
+            runtime.m_idealFrameDuration = 1. / rate;
+            const int64_t period = 1000000000 / rate;
             const auto first = runtime.ovrTimeToXrTime(StereoClock::time + .25);
             runtime.m_fgNeedReprime = false;
 
@@ -249,6 +254,17 @@ namespace virtualdesktop_openxr {
             ComPtr<ID3D11Fence> handoffFence;
             std::optional<LastCopyGate> pending;
             std::optional<ProducerHold> firstHold;
+            std::optional<LastCopyGate> tailGate;
+            bool stagedAtWait{}, stagedAtBegin{}, admittedAtEnd{};
+            if (testTail && tail != TailCase::normal) {
+                // A real presentation dependency immediately after B's copy. Only an S2
+                // queued before the second Wait can settle during that Wait.
+                tailGate.emplace(
+                    source.gpu.device.Get(), presentation.device.Get(), presentation.context.Get(), 2, true, true);
+                tailGate->armed = false;
+                tailGate->startValue = 4;
+                require(SetEvent(tailGate->resume.get()), "observe unexpected copy registrations without blocking");
+            }
             if (latePrevious) {
                 pending.emplace(source.gpu.device.Get(),
                                 presentation.device.Get(),
@@ -278,6 +294,8 @@ namespace virtualdesktop_openxr {
             std::mutex resumeMutex;
             std::condition_variable resumeChanged;
             bool resume{}, enteredBegin{};
+            if (tail == TailCase::hidden)
+                sdk.notVisibleFrame = 3;
             const auto resumeNative = [&] {
                 std::lock_guard lock(resumeMutex);
                 resume = true;
@@ -288,6 +306,45 @@ namespace virtualdesktop_openxr {
                     submissionThread = GetCurrentThreadId();
                     if (id == multiplier)
                         enteredNative = true;
+                }
+                if (releaseAtReplay && phase == 'E' && id == 3) {
+                    std::unique_lock lock(resumeMutex);
+                    enteredBegin = true;
+                    resumeChanged.notify_all();
+                    require(resumeChanged.wait_for(lock, 5s, [&] { return resume; }), "release input in replay End");
+                }
+                if (tailGate && phase == 'B' && id == 4) {
+                    if (tail == TailCase::duringWait) {
+                        stagedAtBegin = tailGate->inserted && tailGate->tailValue == 5;
+                        tailGate->release();
+                        tailGate->mark(1);
+                        require(tailGate->waitMarker(1, 1000), "S2 finishes inside Begin");
+                    } else if (tail == TailCase::punctual && !stagedAtWait) {
+                        tailGate->release(); // A failed baseline must not hang on its normal copy wait.
+                    }
+                    const auto target = first + id * period;
+                    StereoClock::time =
+                        runtime.xrTimeToOvrTime(target + (tail == TailCase::expired ? period / 2 + 100'000 : -250'000));
+                    if (tail == TailCase::lateReady)
+                        StereoClock::time = runtime.xrTimeToOvrTime(target + period / 2 - 100'000);
+                    if (tail == TailCase::crossing) {
+                        StereoClock::time = runtime.xrTimeToOvrTime(target + period / 2 - 1'000);
+                        StereoClock::advanceAfterSample = runtime.xrTimeToOvrTime(target + period / 2 + 100'000);
+                    }
+                }
+                if (tailGate && phase == 'E' && id == 4) {
+                    std::lock_guard lock(runtime.m_asyncSubmissionMutex);
+                    admittedAtEnd = runtime.m_asyncSubmissionReady;
+                }
+                if (tailGate && phase == 'E' && id == 5) {
+                    if (tail == TailCase::pending && stagedAtWait) {
+                        require(tailGate->consumer.load()->GetCompletedValue() == 4,
+                                "B is copied and S2 still blocked at real End entry");
+                        require(handoffFence->GetCompletedValue() == 4,
+                                "S2 End marker cannot pass its blocked GPU queue");
+                    }
+                    tailGate->release();
+                    tailGate->armed = false;
                 }
                 if (phase == 'B' && failedRead && id == multiplier)
                     pending->failNextWorkerRead = true;
@@ -381,7 +438,27 @@ namespace virtualdesktop_openxr {
                     require(completed(consumer, pending->tailValue, 1000),
                             "all queued copies ready when the successor Wait returns");
                 }
-                if (catchUp && id == static_cast<long long>(multiplier + 1)) {
+                if (tailGate && id == 4) {
+                    {
+                        std::lock_guard lock(runtime.m_asyncSubmissionMutex);
+                        require(!runtime.m_asyncSubmissionReady, "producer must remain closed during early staging");
+                    }
+                    stagedAtWait = tailGate->inserted && tailGate->tailValue == 5;
+                    if (tail == TailCase::duringWait) {
+                        std::lock_guard lock(resumeMutex);
+                        enteredBegin = true;
+                        resumeChanged.notify_all();
+                    }
+                    if (stagedAtWait && tail == TailCase::pending) {
+                        require(completed(tailGate->consumer.load(), 4, 1000), "B settles before held S2");
+                    }
+                    if (stagedAtWait && tail != TailCase::pending) {
+                        tailGate->release();
+                        tailGate->mark(1);
+                        require(tailGate->waitMarker(1, 1000), "S2 settles inside second Wait");
+                    }
+                }
+                if (catchUp && !steady && id == static_cast<long long>(multiplier + 1)) {
                     std::unique_lock lock(resumeMutex);
                     require(resumeChanged.wait_for(lock, 5s, [&] { return resume; }),
                             "test releases the second native slot");
@@ -407,6 +484,10 @@ namespace virtualdesktop_openxr {
                 ends.push_back(handoff);
                 success(presentation.context->Signal(handoffFence.Get(), ends.size()), "native End GPU marker");
                 presentation.context->Flush();
+                if (tailGate && endingId == 3)
+                    tailGate->armed = true;
+                if (tailGate && tail != TailCase::punctual && endingId == 2)
+                    StereoClock::time = runtime.xrTimeToOvrTime(first + 3 * period) + .000005;
                 if (pending && endingId == multiplier - 1) {
                     // The S2 wake case starts after the next S1 expires.
                     StereoClock::time =
@@ -423,6 +504,8 @@ namespace virtualdesktop_openxr {
             std::optional<ProducerHold> slow;
             auto stop = MakeScopeGuard([&] {
                 try {
+                    if (tailGate)
+                        tailGate->release();
                     if (firstHold && firstHold->armed)
                         firstHold->finish();
                     if (pending && pending->resume)
@@ -443,7 +526,16 @@ namespace virtualdesktop_openxr {
             input.period = period;
             input.nrEnabled = nr;
             input.observeAutoDeadline = lead;
-            const std::array<std::vector<uint8_t>, 5> colours{scene(0), scene(8), scene(16), scene(24), scene(32)};
+            std::array<std::vector<uint8_t>, 5> colours{scene(0), scene(8), scene(16), scene(24), scene(32)};
+            if (testTail) {
+                // Move the otherwise stationary right eye in the opposite direction.
+                for (size_t i = 1; i < colours.size(); ++i) {
+                    for (unsigned y = 0; y < height; ++y) {
+                        auto begin = colours[i].begin() + (y * width + eyeWidth) * 4;
+                        std::rotate(begin, begin + i * 8 * 4, begin + eyeWidth * 4);
+                    }
+                }
+            }
             for (unsigned eye = 0; eye < 2; ++eye) {
                 auto& view = input.views[eye];
                 view.rect = {eye * eyeWidth, 0, eyeWidth, height};
@@ -485,6 +577,24 @@ namespace virtualdesktop_openxr {
                     int index{};
                     require(OVR_SUCCESS(transport.acquireFrameGenerationDepthForWrite(chain, &index)),
                             "prior depth reservation was consumed or discarded");
+                    if (testTail && group == 1) {
+                        // Repeated unpublished depth writes must never rotate
+                        // the native destination or the producer index.
+                        for (unsigned discard = 0; discard < 4; ++discard) {
+                            require(OVR_SUCCESS(transport.commit(chain)), "queue unpublished depth");
+                            const auto unused = transport.prepare({chain}, input.serial);
+                            int writer{}, native{};
+                            require(OVR_FAILURE(transport.current(chain, &writer)), "reserved producer is unavailable");
+                            transport.discardUncopiedFgDepth(unused);
+                            require(OVR_SUCCESS(transport.acquireFrameGenerationDepthForWrite(chain, &writer)) &&
+                                        writer == index,
+                                    "discard preserves depth writer");
+                            require(OVR_SUCCESS(
+                                        ovr_GetTextureSwapChainCurrentIndex(runtime.m_ovrSession, chain, &native)) &&
+                                        native == index,
+                                    "discard preserves native destination");
+                        }
+                    }
                     depth.token = input.serial;
                     depth.preparedImage = index;
                     ComPtr<ID3D11Texture2D> image;
@@ -552,6 +662,7 @@ namespace virtualdesktop_openxr {
                 require((ticket.ticket.prime != 0) == primeGroup &&
                             ticket.ticket.previous_serial + 1 == ticket.ticket.current_serial,
                         "ticket contains the expected live prime or consecutive pair");
+                const auto captureBank = ticket.ticket.bank;
                 const auto full = static_cast<ID3D12Fence*>(ticket.ticket.output_ready_fence);
                 const auto fullValue = ticket.ticket.output_ready_value;
                 const auto s1Value = ticket.firstSynthetic.fence ? ticket.firstSynthetic.value : fullValue;
@@ -563,7 +674,7 @@ namespace virtualdesktop_openxr {
                 else
                     require(slow->after->GetCompletedValue() == 0 && full->GetCompletedValue() < fullValue,
                             "slow current pair is still pending before publication");
-                if (checkLateB && withDepth) {
+                if ((checkLateB || (testTail && !gated)) && withDepth) {
                     // The full FG fence does not cover the later depth commands.
                     // Isolate the copy dependency from deferred input recovery.
                     finishInput();
@@ -579,7 +690,7 @@ namespace virtualdesktop_openxr {
                     }
                 } else if (!checkLateB) {
                     StereoClock::time = runtime.xrTimeToOvrTime(reservation.firstTarget + skipped * period) +
-                                        (gated && !preDeadline && !slowEnd ? .001 : -.003);
+                                        (gated && !preDeadline && !slowEnd ? (testTail ? .000017 : .001) : -.003);
                 }
                 if (checkLateB && split)
                     firstHold.emplace(presentation.device.Get(), presentation.context.Get(), source.gpu.device.Get());
@@ -654,7 +765,16 @@ namespace virtualdesktop_openxr {
                             "the worker hands off the selected image independently of the admitted producer");
                     require(pending->registrations == 1, "one registration for the selected consumer value");
                 }
-                if (gated && !lateEnd && autoCase != AutoCase::leadReady) {
+                if (gated && tailGate) {
+                    {
+                        std::unique_lock lock(resumeMutex);
+                        require(resumeChanged.wait_for(lock, 3s, [&] { return enteredBegin; }),
+                                "worker reaches first replay with input held");
+                    }
+                    require(full->GetCompletedValue() < fullValue && slow->after->GetCompletedValue() == 0,
+                            "current source still unavailable at S1");
+                    makeInputReady();
+                } else if (gated && !lateEnd && autoCase != AutoCase::leadReady) {
                     require(sdk.waitFor([&] { return ends.size() > priorEnds; }),
                             "first eligible native slot still presents promptly");
                     const bool progressed = !onlyB && completed(handoffFence.Get(), priorEnds + 1, 1000);
@@ -756,7 +876,7 @@ namespace virtualdesktop_openxr {
                     }
                     require(ended, "late S1 blocked the next native Wait behind its copy");
                 }
-                if (!ended && slowEnd) {
+                if (!ended && (slowEnd || testTail)) {
                     {
                         std::lock_guard lock(sdk.mutex);
                         for (const auto& handoff : ends)
@@ -850,7 +970,131 @@ namespace virtualdesktop_openxr {
                                 "healthy delivery submits every intended synthetic role before B");
                     }
                 }
-                if (gated && catchUp && autoRecovery && multiplier >= 3)
+                if (testTail && group) {
+                    const auto& before = ends[priorEnds - 1];
+                    const auto& initial = ends[priorEnds];
+                    const auto& second = ends[priorEnds + 1];
+                    const auto& last = ends[priorEnds + 2];
+                    const auto s2Chain = runtime.m_fgPresentationBanks[0][1].ovrSwapchain;
+                    const auto bChain = runtime.m_fgPresentationBanks[captureBank][2].ovrSwapchain;
+                    const bool sameBank = before.layer.EyeFov.ColorTexture[0] == bChain;
+                    if (sameBank) {
+                        require(before.colourIndex != last.colourIndex, "B must rotate to a different colour index");
+                        if (withDepth)
+                            require(before.depthIndex != last.depthIndex, "B must rotate to a different depth index");
+                    }
+                    const bool prior = second.layer.EyeFov.ColorTexture[0] == before.layer.EyeFov.ColorTexture[0] &&
+                                       second.colourIndex == before.colourIndex;
+                    const bool haveS2 = second.layer.EyeFov.ColorTexture[0] == s2Chain;
+                    const bool rejected = gated && (tail == TailCase::pending || tail == TailCase::expired ||
+                                                    tail == TailCase::crossing || tail == TailCase::hidden);
+                    const bool needS2 = !rejected;
+                    if (gated && tailGate) {
+                        std::cout << "TAIL staged=" << stagedAtWait << " S2=" << haveS2 << " prior=" << prior
+                                  << " registrations=" << tailGate->registrations << " bank=" << captureBank
+                                  << " rotated=" << sameBank << " admitted=" << admittedAtEnd << std::endl;
+                        require(!tailGate->registrations, "no new S2 CPU fence wait");
+                    }
+                    if (gated && tailGate) {
+                        if (tail == TailCase::duringWait)
+                            require(!stagedAtWait && stagedAtBegin, "input finished in Wait, staged before Begin");
+                        if (needS2)
+                            require(admittedAtEnd, "recovered S2 admits the next producer before End");
+                        if (!autoRecovery && tail == TailCase::pending)
+                            require(!admittedAtEnd, "busy S2 must not admit a producer ahead of fallback");
+                    }
+                    for (unsigned eye = 0; eye < 2; ++eye) {
+                        if (gated) {
+                            require(initial.layer.EyeFov.ColorTexture[eye] == before.layer.EyeFov.ColorTexture[eye] &&
+                                        initial.colourIndex == before.colourIndex &&
+                                        initial.layer.EyeFov.SensorSampleTime == before.layer.EyeFov.SensorSampleTime &&
+                                        initial.layer.EyeFov.RenderPose[eye].Position.y ==
+                                            before.layer.EyeFov.RenderPose[eye].Position.y,
+                                    "replay both eyes with the original stamp and pose");
+                            if (withDepth)
+                                require(initial.layer.EyeFovDepth.DepthTexture[eye] ==
+                                                before.layer.EyeFovDepth.DepthTexture[eye] &&
+                                            initial.depthIndex == before.depthIndex,
+                                        "preserve preceding depth");
+                        } else
+                            require(initial.layer.EyeFov.ColorTexture[eye] ==
+                                        runtime.m_fgPresentationBanks[0][0].ovrSwapchain,
+                                    "next intact group must resume S1");
+                        require(last.layer.EyeFov.ColorTexture[eye] == bChain, "real B uses current bank");
+                        if (needS2 || haveS2) {
+                            require(second.layer.Header.Type == ovrLayerType_EyeFov &&
+                                        second.layer.EyeFov.ColorTexture[eye] == s2Chain &&
+                                        second.layer.EyeFov.SensorSampleTime == layer.EyeFov.SensorSampleTime &&
+                                        second.layer.EyeFov.RenderPose[eye].Position.y == float(group) &&
+                                        second.layer.EyeFov.Viewport[eye].Pos.x == int(eye * eyeWidth),
+                                    "recover S2 at its own slot with matching eye and pose");
+                        } else if (prior) {
+                            require(autoRecovery &&
+                                        second.layer.EyeFov.ColorTexture[eye] ==
+                                            before.layer.EyeFov.ColorTexture[eye] &&
+                                        second.layer.EyeFov.SensorSampleTime == before.layer.EyeFov.SensorSampleTime,
+                                    "Auto replay keeps previous B metadata");
+                            require(std::memcmp(&second.layer.EyeFov.RenderPose[eye],
+                                                &before.layer.EyeFov.RenderPose[eye],
+                                                sizeof(ovrPosef)) == 0,
+                                    "Auto replay keeps both previous B poses");
+                            if (withDepth)
+                                require(second.layer.Header.Type == ovrLayerType_EyeFovDepth &&
+                                            second.layer.EyeFovDepth.DepthTexture[eye] ==
+                                                before.layer.EyeFovDepth.DepthTexture[eye] &&
+                                            second.depthIndex == before.depthIndex,
+                                        "second replay retains both eyes of previous depth");
+                        } else {
+                            require(second.layer.EyeFov.ColorTexture[eye] == bChain &&
+                                        second.colourIndex == last.colourIndex,
+                                    "B fallback cannot commit twice");
+                        }
+                    }
+                    if (gated) {
+                        // Verify the replayed image again after current B has
+                        // committed. A chain/index check alone misses overwrites.
+                        ComPtr<ID3D11Texture2D> old;
+                        require(OVR_SUCCESS(ovr_GetTextureSwapChainBufferDX(runtime.m_ovrSession,
+                                                                            before.layer.EyeFov.ColorTexture[0],
+                                                                            before.colourIndex,
+                                                                            IID_PPV_ARGS(&old))),
+                                "read retained real image after advancing B");
+                        require(presentation.read(old.Get()) == colours[group], "retained stereo pixels unchanged");
+                        if (withDepth) {
+                            ComPtr<ID3D11Texture2D> depth;
+                            require(
+                                OVR_SUCCESS(ovr_GetTextureSwapChainBufferDX(runtime.m_ovrSession,
+                                                                            before.layer.EyeFovDepth.DepthTexture[0],
+                                                                            before.depthIndex,
+                                                                            IID_PPV_ARGS(&depth))),
+                                "read retained depth image after advancing B");
+                            const auto bytes = presentation.read(depth.Get());
+                            for (size_t offset = 0; offset < bytes.size(); offset += sizeof(float)) {
+                                float value{};
+                                std::memcpy(&value, bytes.data() + offset, sizeof(value));
+                                require(value == group / 8.f, "retained stereo depth unchanged");
+                            }
+                        }
+                    }
+                    if (rejected)
+                        require(!haveS2 && prior == (autoRecovery && tail != TailCase::hidden),
+                                "reject unqualified S2");
+                    if (gated && tailGate)
+                        require(stagedAtWait == (tail != TailCase::hidden && tail != TailCase::duringWait),
+                                "stage only after a visible replay and with both sources ready");
+                    if (haveS2) {
+                        ComPtr<ID3D11Texture2D> synthetic;
+                        require(OVR_SUCCESS(ovr_GetTextureSwapChainBufferDX(
+                                    runtime.m_ovrSession, s2Chain, second.colourIndex, IID_PPV_ARGS(&synthetic))),
+                                "read actual submitted S2 index");
+                        auto pixels = presentation.read(synthetic.Get());
+                        require(pixels != colours[group] && pixels != colours[group + 1], "distinct generated pixels");
+                        std::ofstream out("s2-" + std::to_string(group) + ".rgba", std::ios::binary);
+                        out.write(reinterpret_cast<const char*>(pixels.data()), pixels.size());
+                        out.close();
+                        require(out.good(), "save both committed eye regions for comparison");
+                    }
+                } else if (gated && catchUp && autoRecovery && multiplier >= 3)
                     require(ends[priorEnds + 1].layer.EyeFov.ColorTexture[0] ==
                                 runtime.m_fgPresentationBanks[0][1].ovrSwapchain,
                             "Auto can deliver a ready S2 after an S1 replay");
@@ -900,7 +1144,7 @@ namespace virtualdesktop_openxr {
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        require(argc == 4 || argc == 5,
+        require(argc == 4 || argc == 5 || argc == 8,
                 "usage: nr_fg_retained_stereo_regression OVRNULL_DIRECTORY FG_DLL "
                 "colour|depth|consecutive|catch-up|auto-starvation|auto-colour|auto-catch|auto-lead|auto-expiry|auto-"
                 "only-b|"
@@ -913,7 +1157,8 @@ int wmain(int argc, wchar_t** argv) {
                 "late-b-begin-grace-ready|late-b-begin-grace-source|late-b-begin-grace-wake|"
                 "late-b-begin-grace-ready-off|late-b-begin-grace-busy|late-b-begin-grace-busy-off|"
                 "late-b-begin-grace-failed-read|late-b-begin-ordinary-expiry|late-b-begin-staged-expiry|"
-                "late-b-tail-staged|late-b-paused-after-begin [2|3|4]");
+                "late-b-tail-staged|late-b-paused-after-begin [2|3|4] "
+                "[early|punctual|pending|expired|crossing|late-ready|normal|during-wait|hidden 90|120 colour|depth]");
         const std::wstring mode = argv[3];
         using virtualdesktop_openxr::LateB;
         LateB late = LateB::none;
@@ -968,7 +1213,37 @@ int wmain(int argc, wchar_t** argv) {
         if (mode == L"late-b-paused-after-begin")
             late = LateB::pausedAfterBegin;
         const bool latePrevious = late != LateB::none;
-        const unsigned multiplier = argc == 5 ? std::stoul(argv[4]) : 3;
+        const unsigned multiplier = argc >= 5 ? std::stoul(argv[4]) : 3;
+        using virtualdesktop_openxr::TailCase;
+        TailCase tail = TailCase::none;
+        unsigned rate = 90;
+        if (argc == 8) {
+            const std::wstring scenario = argv[5];
+            rate = std::stoul(argv[6]);
+            require(multiplier == 3 && (mode == L"auto-catch" || mode == L"catch-up") && (rate == 90 || rate == 120) &&
+                        (std::wstring(argv[7]) == L"colour" || std::wstring(argv[7]) == L"depth"),
+                    "invalid 3x tail case");
+            if (scenario == L"early")
+                tail = TailCase::early;
+            else if (scenario == L"late-ready")
+                tail = TailCase::lateReady;
+            else if (scenario == L"punctual")
+                tail = TailCase::punctual;
+            else if (scenario == L"crossing" && mode == L"catch-up")
+                tail = TailCase::crossing;
+            else if (scenario == L"normal")
+                tail = TailCase::normal;
+            else if (scenario == L"pending")
+                tail = TailCase::pending;
+            else if (scenario == L"expired")
+                tail = TailCase::expired;
+            else if (scenario == L"during-wait")
+                tail = TailCase::duringWait;
+            else if (scenario == L"hidden")
+                tail = TailCase::hidden;
+            else
+                require(false, "invalid tail condition");
+        }
         require(multiplier >= 2 && multiplier <= 4, "supported multiplier");
         using virtualdesktop_openxr::AutoCase;
         const auto autoCase = mode == L"auto-starvation" || mode == L"auto-colour" ? AutoCase::starvation
@@ -1001,18 +1276,22 @@ int wmain(int argc, wchar_t** argv) {
                 late != LateB::readyInBegin && late != LateB::expiredInBegin && late != LateB::directS2 &&
                 late != LateB::graceSource && late != LateB::ordinaryExpiry &&
                 mode != L"late-b-begin-grace-ready-off" && mode != L"late-b-begin-grace-busy-off",
-            (autoRecovery && mode != L"auto-colour") || mode == L"depth" || mode == L"consecutive" ||
-                mode == L"catch-up" || mode == L"warmup" || mode == L"late-b-depth" || mode == L"late-b-ready-depth",
+            argc == 8 ? std::wstring(argv[7]) == L"depth"
+                      : (autoRecovery && mode != L"auto-colour") || mode == L"depth" || mode == L"consecutive" ||
+                            mode == L"catch-up" || mode == L"warmup" || mode == L"late-b-depth" ||
+                            mode == L"late-b-ready-depth",
             mode == L"consecutive" || autoCase == AutoCase::starvation,
             mode == L"history-change",
             mode == L"catch-up" || mode == L"auto-catch",
             mode == L"pre-deadline" || (mode == L"auto-catch" && multiplier == 4),
-            mode == L"steady" || (mode == L"nr-off" && multiplier == 4) || latePrevious,
+            tail == TailCase::normal || mode == L"steady" || (mode == L"nr-off" && multiplier == 4) || latePrevious,
             mode == L"warmup",
             mode == L"slow-end",
             autoCase,
             multiplier,
-            late);
+            late,
+            tail,
+            rate);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

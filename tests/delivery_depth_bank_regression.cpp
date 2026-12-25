@@ -203,7 +203,11 @@ namespace virtualdesktop_openxr {
                 check(rejectsBankWriter(transport, bank), "producer-committed bank rejects another writer");
                 auto batch = transport.prepare({bank}, 1);
                 check(rejectsBankWriter(transport, bank), "published depth bank rejects another writer");
-                transport.copy(batch);
+                check(!transport.copy(batch, bankIndex), "protect a retained native depth image");
+                check(!transport.completionUnknown() && !transport.statistics().nativeCopies &&
+                          !transport.statistics().nativeCommits && rejectsBankWriter(transport, bank),
+                      "a refused early copy must preserve B's exact receipt");
+                check(transport.copy(batch, (bankIndex + 1) % bankLength), "retry into a distinct native image");
                 presentation.drain();
                 check(transport.statistics().nativeCopies == 1 && transport.statistics().nativeCommits == 0,
                       "copy and readDone finish before any FG consumer/native Commit");

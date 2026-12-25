@@ -169,6 +169,9 @@ for source in args.sources:
                            if not (private_system and item.name == 'system.obj')
                            and not (shader_fixture and item.name == 'NrSpatialPipeline.obj')]
         link_args += list(map(str, runtime_objects))
+        nvapi = repo / 'external/nvapi'
+        if (nvapi / 'nvapi.h').is_file() and (nvapi / 'amd64/nvapi64.lib').is_file():
+            link_args.append(str(nvapi / 'amd64/nvapi64.lib'))
     link_args += libraries + [str(repo / item) for item in native_libraries]
     response(out / (name + '-link.rsp'), link_args)
     batch = out / (name + '-build.cmd')

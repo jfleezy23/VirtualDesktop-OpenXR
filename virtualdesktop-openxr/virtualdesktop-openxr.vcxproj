@@ -917,6 +917,20 @@ echo const char* RuntimeCommitHash = "%commit%"; &gt; $(IntDir)\commit.h
       <PreprocessorDefinitions>VDXR_PRIVATE_LAST_ROLE_WAIT_MODE=1;VDXR_PRIVATE_2X_RECOVERY=1;VDXR_PRIVATE_KEEP_ORIGINAL_2X_WAIT=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
+  <PropertyGroup>
+    <AutoNrBoostAvailable Condition="'$(Platform)'=='x64' and Exists('$(ProjectDir)..\external\nvapi\nvapi.h') and Exists('$(ProjectDir)..\external\nvapi\amd64\nvapi64.lib')">true</AutoNrBoostAvailable>
+  </PropertyGroup>
+  <Target Name="ReportAutoNrBoost" BeforeTargets="ClCompile" Condition="'$(Platform)'=='x64'">
+    <Message Importance="high" Condition="'$(AutoNrBoostAvailable)'!='true'" Text="Auto NR startup boost omitted. Stage the x64 NVAPI SDK in external\nvapi to include it." />
+  </Target>
+  <ItemDefinitionGroup Condition="'$(AutoNrBoostAvailable)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>VDXR_AUTO_NR_NVAPI=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>$(ProjectDir)..\external\nvapi\amd64\nvapi64.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Target Name="CompileNrD3D12Shaders" BeforeTargets="ClCompile">
     <PropertyGroup>

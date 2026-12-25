@@ -18,7 +18,7 @@ PYINSTALLER_VERSION = "6.22.3"
 ALLOWED_DLLS = {"python3.dll", "python313.dll", "tcl86t.dll", "tk86t.dll", "libffi-8.dll",
                 "vcruntime140.dll", "vcruntime140_1.dll", "libcrypto-3.dll", "zlib1.dll"}
 DOC_IMAGES = ("docs/images/controls-overview.png", "docs/images/controls-fg-only.png",
-              "docs/images/controls-game-profile.png")
+              "docs/images/controls-game-profile.png", "docs/images/controls-game-picker.png")
 SOURCE_FILES = (
     "vdxr_registry_gui.py", "vdxr_live_status.py", "vdxr_runtime_selection.py", "vdxr_game_profiles.py", "vdxr_launch_trees.py",
     "vdxr_game_catalog.py", "vdxr_game_art.py", "vdxr_local_files.py", "vdxr_steam_catalog.py",

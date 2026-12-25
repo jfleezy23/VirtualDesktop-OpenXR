@@ -78,7 +78,7 @@ class ControlsPackageTests(unittest.TestCase):
             snapshot, bundle = root / "snapshot", root / "bundle"
             (snapshot / "docs/images").mkdir(parents=True)
             bundle.mkdir()
-            guide = b"![Controls](images/controls-overview.png)\n![Backend](images/controls-fg-only.png)\n![Profile](images/controls-game-profile.png)\n"
+            guide = b"![Controls](images/controls-overview.png)\n![Backend](images/controls-fg-only.png)\n![Profile](images/controls-game-profile.png)\n![Picker](images/controls-game-picker.png)\n"
             (snapshot / "docs/NR-FG-CONTROLS.md").write_bytes(guide)
             quickstart = b"# Quickstart\n![Controls](images/controls-overview.png)\n"
             (snapshot / "docs/NR-FG-QUICKSTART.md").write_bytes(quickstart)
@@ -89,7 +89,7 @@ class ControlsPackageTests(unittest.TestCase):
             (snapshot / "docs/DEPTH-MODES.md").write_bytes(depth_guide)
             (snapshot / "docs/GAME-COMPATIBILITY.md").write_bytes(game_guide)
             images = {"controls-overview.png": b"overview\r\nbytes", "controls-fg-only.png": b"backend\r\nbytes",
-                      "controls-game-profile.png": b"profile\r\nbytes"}
+                      "controls-game-profile.png": b"profile\r\nbytes", "controls-game-picker.png": b"picker\r\nbytes"}
             for name, data in images.items():
                 (snapshot / "docs/images" / name).write_bytes(data)
             module.copy_documentation(snapshot, bundle)
@@ -111,6 +111,7 @@ class ControlsPackageTests(unittest.TestCase):
             hashes = module.archive_bundle(bundle, root / "controls.zip")
             self.assertIn("images/controls-overview.png", hashes)
             self.assertIn("images/controls-fg-only.png", hashes)
+            self.assertIn("images/controls-game-picker.png", hashes)
             self.assertIn("SIDE-BY-SIDE-RUNTIME.md", hashes)
             self.assertIn("GAME-COMPATIBILITY.md", hashes)
 
